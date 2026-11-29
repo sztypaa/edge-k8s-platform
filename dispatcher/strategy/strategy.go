@@ -16,7 +16,43 @@ var (
 	ErrNoValidBids       = errors.New("no valid bids received")
 	ErrAllClustersFailed = errors.New("all candidate clusters resigned or timed out")
 	ErrMaxAttempts       = errors.New("max re-auction attempts exceeded")
+	ErrQueueTimeout      = errors.New("task queue timeout exceeded")
 )
+
+// IsNoResourcesError reports whether err indicates that no cluster could currently
+// accept the task due to lack of valid bids or candidate resignations.
+func IsNoResourcesError(err error) bool {
+	return errors.Is(err, ErrNoValidBids) ||
+		errors.Is(err, ErrAllClustersFailed) ||
+		errors.Is(err, ErrMaxAttempts)
+}
+
+// Allocation represents an accepted task allocation on a winning cluster (after ACK),
+// ready to await the final Pod execution result outside the task queue.
+type Allocation struct {
+	Session     AuctionSession
+	Cleanup     func()
+	ClusterID   string
+	TaskID      string
+	ExecTimeout time.Duration
+}
+
+// AwaitResult waits for the allocated cluster to finish executing the task and cleans up the session.
+func (a *Allocation) AwaitResult(ctx context.Context) (*protocol.TaskResult, error) {
+	if a.Cleanup != nil {
+		defer a.Cleanup()
+	}
+
+	res, err := a.Session.AwaitResult(ctx, a.ExecTimeout)
+	if err != nil {
+		log.Printf("[EXECUTION TIMEOUT/ERROR] Task %s on cluster %s: %v", a.TaskID, a.ClusterID, err)
+		return nil, err
+	}
+	if res != nil {
+		res.TaskID = a.TaskID
+	}
+	return res, nil
+}
 
 // AuctionSession defines the transport and orchestration primitives for a single active auction session.
 type AuctionSession interface {
@@ -37,6 +73,7 @@ type AuctionManager interface {
 // and reacting to cluster acceptance (ACK) or resignation (RES).
 type AuctioneerStrategy interface {
 	Name() string
+	Allocate(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*Allocation, error)
 	RunAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, error)
 }
 
@@ -77,14 +114,19 @@ func (s *RankingFallbackStrategy) Name() string {
 	return protocol.StrategyRankingFallback
 }
 
-func (s *RankingFallbackStrategy) RunAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, error) {
+func (s *RankingFallbackStrategy) Allocate(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*Allocation, error) {
 	log.Printf("[STRATEGY: %s] Starting auction for task %s", s.Name(), task.TaskID)
 
 	session, cleanup, err := mgr.NewAuction(ctx, task)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create auction session: %w", err)
 	}
-	defer cleanup()
+	allocated := false
+	defer func() {
+		if !allocated && cleanup != nil {
+			cleanup()
+		}
+	}()
 
 	if err := session.PublishCFP(ctx, task); err != nil {
 		return nil, fmt.Errorf("failed to publish CFP: %w", err)
@@ -140,16 +182,26 @@ func (s *RankingFallbackStrategy) RunAuction(ctx context.Context, mgr AuctionMan
 		log.Printf("[TASK ACCEPTED] Task %s confirmed by %s (ACK received). Awaiting execution result...",
 			task.TaskID, candidate.ClusterID)
 
-		res, err := session.AwaitResult(ctx, s.ExecTimeout)
-		if err != nil {
-			log.Printf("[EXECUTION TIMEOUT/ERROR] Task %s on cluster %s: %v", task.TaskID, candidate.ClusterID, err)
-			return nil, err
-		}
-		return res, nil
+		allocated = true
+		return &Allocation{
+			Session:     session,
+			Cleanup:     cleanup,
+			ClusterID:   candidate.ClusterID,
+			TaskID:      task.TaskID,
+			ExecTimeout: s.ExecTimeout,
+		}, nil
 	}
 
 	return nil, fmt.Errorf("%w: all %d candidates resigned/failed for task %s",
 		ErrAllClustersFailed, len(candidates), task.TaskID)
+}
+
+func (s *RankingFallbackStrategy) RunAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, error) {
+	alloc, err := s.Allocate(ctx, mgr, task)
+	if err != nil {
+		return nil, err
+	}
+	return alloc.AwaitResult(ctx)
 }
 
 // ReauctionStrategy selects the highest scoring bidder. If that cluster resigns (RES) or fails
@@ -174,7 +226,7 @@ func (s *ReauctionStrategy) Name() string {
 	return protocol.StrategyReauction
 }
 
-func (s *ReauctionStrategy) RunAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, error) {
+func (s *ReauctionStrategy) Allocate(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*Allocation, error) {
 	maxAttempts := s.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = protocol.DefaultMaxReauctions
@@ -196,15 +248,13 @@ func (s *ReauctionStrategy) RunAuction(ctx context.Context, mgr AuctionManager, 
 		log.Printf("[STRATEGY: %s] Task %s: creating new auction (round %d/%d, auction ID: %s)",
 			s.Name(), task.TaskID, attempt, maxAttempts, attemptTask.TaskID)
 
-		res, resigned, err := s.executeSingleAuction(ctx, mgr, attemptTask)
+		alloc, resigned, err := s.allocateSingleAuction(ctx, mgr, attemptTask, task.TaskID)
 		if err != nil && !resigned {
 			return nil, err
 		}
 
-		if !resigned && res != nil {
-			// Restore the original task ID in the result
-			res.TaskID = task.TaskID
-			return res, nil
+		if !resigned && alloc != nil {
+			return alloc, nil
 		}
 
 		log.Printf("[RE-AUCTION TRIGGERED] Auction %s round %d failed due to resignation/timeout. Next round will create a new auction...",
@@ -215,12 +265,25 @@ func (s *ReauctionStrategy) RunAuction(ctx context.Context, mgr AuctionManager, 
 		ErrMaxAttempts, task.TaskID, maxAttempts)
 }
 
-func (s *ReauctionStrategy) executeSingleAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, bool, error) {
+func (s *ReauctionStrategy) RunAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP) (*protocol.TaskResult, error) {
+	alloc, err := s.Allocate(ctx, mgr, task)
+	if err != nil {
+		return nil, err
+	}
+	return alloc.AwaitResult(ctx)
+}
+
+func (s *ReauctionStrategy) allocateSingleAuction(ctx context.Context, mgr AuctionManager, task protocol.TaskCFP, origTaskID string) (*Allocation, bool, error) {
 	session, cleanup, err := mgr.NewAuction(ctx, task)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to create auction session: %w", err)
 	}
-	defer cleanup()
+	allocated := false
+	defer func() {
+		if !allocated && cleanup != nil {
+			cleanup()
+		}
+	}()
 
 	if err := session.PublishCFP(ctx, task); err != nil {
 		return nil, false, fmt.Errorf("failed to publish CFP: %w", err)
@@ -234,7 +297,7 @@ func (s *ReauctionStrategy) executeSingleAuction(ctx context.Context, mgr Auctio
 	candidates := FilterAndSortBids(rawBids, task.OriginClusterID)
 	if len(candidates) == 0 {
 		log.Printf("[AUCTION ROUND FAILED] Auction %s: no valid bids received", task.TaskID)
-		return nil, true, fmt.Errorf("%w for auction %s", ErrNoValidBids, task.TaskID)
+		return nil, false, fmt.Errorf("%w for auction %s", ErrNoValidBids, task.TaskID)
 	}
 
 	bestBid := candidates[0]
@@ -268,13 +331,14 @@ func (s *ReauctionStrategy) executeSingleAuction(ctx context.Context, mgr Auctio
 	log.Printf("[TASK ACCEPTED] Auction %s confirmed by %s (ACK received). Awaiting execution result...",
 		task.TaskID, bestBid.ClusterID)
 
-	res, err := session.AwaitResult(ctx, s.ExecTimeout)
-	if err != nil {
-		log.Printf("[EXECUTION TIMEOUT/ERROR] Auction %s on cluster %s: %v", task.TaskID, bestBid.ClusterID, err)
-		return nil, false, err
-	}
-
-	return res, false, nil
+	allocated = true
+	return &Allocation{
+		Session:     session,
+		Cleanup:     cleanup,
+		ClusterID:   bestBid.ClusterID,
+		TaskID:      origTaskID,
+		ExecTimeout: s.ExecTimeout,
+	}, false, nil
 }
 
 // ResolveStrategy returns an appropriate strategy instance based on the strategy name.

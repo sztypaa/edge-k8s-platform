@@ -2,10 +2,11 @@ package tests
 
 import (
 	"context"
-	"testing"
-	"time"
 	"dispatcher/strategy"
 	"k8s-mqtt-agent/pkg/protocol"
+	"sync"
+	"testing"
+	"time"
 )
 
 type mockAuctionSession struct {
@@ -62,14 +63,19 @@ func (m *mockAuctionSession) AwaitResult(ctx context.Context, timeout time.Durat
 }
 
 type mockAuctionManager struct {
+	mu              sync.Mutex
 	sessionsCreated []*mockAuctionSession
 	cleanupsCalled  int
 	sessionsQueue   []*mockAuctionSession
+	onNewAuction    func(task protocol.TaskCFP) *mockAuctionSession
 }
 
 func (mgr *mockAuctionManager) NewAuction(ctx context.Context, task protocol.TaskCFP) (strategy.AuctionSession, func(), error) {
+	mgr.mu.Lock()
 	var s *mockAuctionSession
-	if len(mgr.sessionsQueue) > 0 {
+	if mgr.onNewAuction != nil {
+		s = mgr.onNewAuction(task)
+	} else if len(mgr.sessionsQueue) > 0 {
 		s = mgr.sessionsQueue[0]
 		mgr.sessionsQueue = mgr.sessionsQueue[1:]
 	} else {
@@ -77,9 +83,12 @@ func (mgr *mockAuctionManager) NewAuction(ctx context.Context, task protocol.Tas
 	}
 	s.taskID = task.TaskID
 	mgr.sessionsCreated = append(mgr.sessionsCreated, s)
+	mgr.mu.Unlock()
 
 	cleanup := func() {
+		mgr.mu.Lock()
 		mgr.cleanupsCalled++
+		mgr.mu.Unlock()
 	}
 	return s, cleanup, nil
 }
