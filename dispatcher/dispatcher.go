@@ -238,7 +238,7 @@ func (d *Dispatcher) Strategy() strategy.AuctioneerStrategy {
 func (d *Dispatcher) NewAuction(ctx context.Context, task protocol.TaskCFP) (strategy.AuctionSession, func(), error) {
 	session := d.registerSession(task.TaskID, task.OriginClusterID)
 	cleanup := func() {
-		d.removeSession(task.TaskID)
+		d.removeSession(task.TaskID, session)
 	}
 	return session, cleanup, nil
 }
@@ -251,10 +251,12 @@ func (d *Dispatcher) registerSession(taskID, originCluster string) *AuctionSessi
 	return session
 }
 
-func (d *Dispatcher) removeSession(taskID string) {
+func (d *Dispatcher) removeSession(taskID string, session *AuctionSession) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.sessions, taskID)
+	if current, exists := d.sessions[taskID]; exists && current == session {
+		delete(d.sessions, taskID)
+	}
 }
 
 func (d *Dispatcher) handleBid(client mqtt.Client, msg mqtt.Message) {
@@ -382,8 +384,30 @@ func (d *Dispatcher) peekQueue() (*queuedTask, time.Duration) {
 
 func (d *Dispatcher) popQueue(target *queuedTask) bool {
 	d.queueMu.Lock()
+	removed := d.removeLocked(target)
+	d.queueMu.Unlock()
+
+	if removed {
+		select {
+		case d.enqueueNotifyChan <- struct{}{}:
+		default:
+		}
+	}
+	return removed
+}
+
+func (d *Dispatcher) completeQueuedTask(target *queuedTask, res allocResult) bool {
+	d.queueMu.Lock()
 	defer d.queueMu.Unlock()
 
+	if d.removeLocked(target) {
+		target.doneChan <- res
+		return true
+	}
+	return false
+}
+
+func (d *Dispatcher) removeLocked(target *queuedTask) bool {
 	for i, item := range d.queue {
 		if item == target {
 			copy(d.queue[i:], d.queue[i+1:])
@@ -393,6 +417,18 @@ func (d *Dispatcher) popQueue(target *queuedTask) bool {
 		}
 	}
 	return false
+}
+
+func (d *Dispatcher) drainQueueOnStop() {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+
+	errClosed := errors.New("dispatcher closed")
+	for i, item := range d.queue {
+		item.doneChan <- allocResult{err: errClosed}
+		d.queue[i] = nil
+	}
+	d.queue = d.queue[:0]
 }
 
 func (d *Dispatcher) processQueue() {
@@ -412,9 +448,8 @@ func (d *Dispatcher) processQueue() {
 		cancel()
 
 		if err == nil && alloc != nil {
-			if d.popQueue(item) {
+			if d.completeQueuedTask(item, allocResult{alloc: alloc}) {
 				log.Printf("[QUEUE ALLOCATED] Queued task %s accepted by cluster %s", item.task.TaskID, alloc.ClusterID)
-				item.doneChan <- allocResult{alloc: alloc}
 			} else if alloc.Cleanup != nil {
 				alloc.Cleanup()
 			}
@@ -422,18 +457,15 @@ func (d *Dispatcher) processQueue() {
 		}
 
 		if item.ctx.Err() != nil {
-			if d.popQueue(item) {
-				item.doneChan <- allocResult{err: item.ctx.Err()}
-			}
+			d.completeQueuedTask(item, allocResult{err: item.ctx.Err()})
 			continue
 		}
 
 		if !time.Now().Before(item.deadline) || errors.Is(err, context.DeadlineExceeded) {
-			if d.popQueue(item) {
+			if d.completeQueuedTask(item, allocResult{
+				err: fmt.Errorf("%w: task %s", strategy.ErrQueueTimeout, item.task.TaskID),
+			}) {
 				log.Printf("[QUEUE TIMEOUT] Task %s expired in FIFO queue", item.task.TaskID)
-				item.doneChan <- allocResult{
-					err: fmt.Errorf("%w: task %s", strategy.ErrQueueTimeout, item.task.TaskID),
-				}
 			}
 			continue
 		}
@@ -443,13 +475,13 @@ func (d *Dispatcher) processQueue() {
 			return
 		}
 
-		if d.popQueue(item) {
-			item.doneChan <- allocResult{err: err}
-		}
+		d.completeQueuedTask(item, allocResult{err: err})
 	}
 }
 
 func (d *Dispatcher) queueWorkerLoop() {
+	defer d.drainQueueOnStop()
+
 	for {
 		d.evictExpired()
 		first, waitDur := d.peekQueue()
@@ -533,7 +565,12 @@ func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*pro
 		}
 		return res.alloc.AwaitResult(ctx)
 	case <-ctx.Done():
-		d.popQueue(item)
+		if !d.popQueue(item) {
+			res := <-item.doneChan
+			if res.alloc != nil && res.alloc.Cleanup != nil {
+				res.alloc.Cleanup()
+			}
+		}
 		return nil, ctx.Err()
 	}
 }

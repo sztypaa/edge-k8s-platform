@@ -33,13 +33,19 @@ func (s *stubSession) AwaitResult(ctx context.Context, d time.Duration) (*protoc
 type stubManager struct {
 	mu       sync.Mutex
 	onCreate func(task protocol.TaskCFP) *stubSession
+	onClean  func(task protocol.TaskCFP)
 }
 
 func (m *stubManager) NewAuction(ctx context.Context, task protocol.TaskCFP) (strategy.AuctionSession, func(), error) {
 	m.mu.Lock()
 	s := m.onCreate(task)
 	m.mu.Unlock()
-	return s, func() {}, nil
+	cleanup := func() {
+		if m.onClean != nil {
+			m.onClean(task)
+		}
+	}
+	return s, cleanup, nil
 }
 
 func TestDispatcherFIFOQueue_RetryAndOrder(t *testing.T) {
@@ -141,5 +147,69 @@ func TestDispatcherFIFOQueue_Timeout(t *testing.T) {
 	_, err := d.runAuction(context.Background(), protocol.TaskCFP{TaskID: "task-expire"})
 	if !errors.Is(err, strategy.ErrQueueTimeout) {
 		t.Fatalf("Expected ErrQueueTimeout, got: %v", err)
+	}
+}
+
+func TestDispatcherFIFOQueue_CancelRaceDoesNotLeakSession(t *testing.T) {
+	var mu sync.Mutex
+	created := 0
+	cleaned := 0
+	attempt := 0
+
+	mgr := &stubManager{
+		onCreate: func(task protocol.TaskCFP) *stubSession {
+			mu.Lock()
+			created++
+			attempt++
+			curAttempt := attempt
+			mu.Unlock()
+
+			// First attempt per task fails (enters queue); retry succeeds right as context cancels.
+			if curAttempt%2 == 1 {
+				return &stubSession{taskID: task.TaskID, bids: nil}
+			}
+			return &stubSession{
+				taskID: task.TaskID,
+				bids: []protocol.BidPayload{
+					{TaskID: task.TaskID, ClusterID: "cluster-1", Score: 900},
+				},
+				result: &protocol.TaskResult{
+					TaskID:     task.TaskID,
+					ClusterID:  "cluster-1",
+					Status:     protocol.TaskStatusSucceeded,
+					DurationMs: 5,
+				},
+			}
+		},
+		onClean: func(task protocol.TaskCFP) {
+			mu.Lock()
+			cleaned++
+			mu.Unlock()
+		},
+	}
+
+	strat := &strategy.RankingFallbackStrategy{
+		BiddingDuration: 2 * time.Millisecond,
+		AckTimeout:      20 * time.Millisecond,
+		ExecTimeout:     20 * time.Millisecond,
+	}
+
+	d := NewDispatcherWithQueue(nil, strat, 200*time.Millisecond, 5*time.Millisecond)
+	d.auctionMgr = mgr
+	defer d.Close()
+
+	for i := 0; i < 30; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Millisecond)
+		_, _ = d.runAuction(ctx, protocol.TaskCFP{TaskID: "race-task"})
+		cancel()
+	}
+
+	// Wait briefly for any in-flight worker iteration to finish cleanup
+	time.Sleep(20 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if created != cleaned {
+		t.Fatalf("Session leak detected: created %d sessions, but cleaned %d", created, cleaned)
 	}
 }
