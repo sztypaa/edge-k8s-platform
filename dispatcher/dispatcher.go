@@ -268,6 +268,7 @@ func (d *Dispatcher) registerSession(taskID, originCluster string) *AuctionSessi
 	return session
 }
 
+// removeSession removes [AuctionSession] for specified task.
 func (d *Dispatcher) removeSession(taskID string, session *AuctionSession) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
