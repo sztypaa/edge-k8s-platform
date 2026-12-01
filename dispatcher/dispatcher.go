@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dispatcher/strategy"
@@ -17,6 +18,8 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
+
+var taskSeq atomic.Uint64
 
 const (
 	defaultAckChanCapacity    = 16
@@ -526,7 +529,7 @@ func (d *Dispatcher) handleMQTTRequest(client mqtt.Client, msg mqtt.Message) {
 
 func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*protocol.TaskResult, error) {
 	if req.TaskID == "" {
-		req.TaskID = fmt.Sprintf("job-%d", time.Now().UnixNano()/1e6)
+		req.TaskID = fmt.Sprintf("job-%d-%d", time.Now().UnixMilli(), taskSeq.Add(1))
 	}
 	if req.Image == "" {
 		req.Image = defaultTaskImage
