@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dispatcher/strategy"
@@ -16,6 +18,8 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
+
+var taskSeq atomic.Uint64
 
 const (
 	defaultAckChanCapacity    = 16
@@ -181,24 +185,68 @@ func (s *AuctionSession) NotifyResult(res protocol.TaskResult) {
 	}
 }
 
+type allocResult struct {
+	alloc *strategy.Allocation
+	err   error
+}
+
+type queuedTask struct {
+	task     protocol.TaskCFP
+	deadline time.Time
+	ctx      context.Context
+	doneChan chan allocResult
+}
+
 // Dispatcher is responsible for managing [AuctionSession]s and choosing winner.
 type Dispatcher struct {
 	mqttClient mqtt.Client
 	strategy   strategy.AuctioneerStrategy
+	auctionMgr strategy.AuctionManager
 	mu         sync.Mutex
 	sessions   map[string]*AuctionSession
+
+	queueTimeout      time.Duration
+	retryInterval     time.Duration
+	queueMu           sync.Mutex
+	queue             []*queuedTask
+	enqueueNotifyChan chan struct{}
+	resourceFreedChan chan struct{}
+	stopOnce          sync.Once
+	stopChan          chan struct{}
 }
 
 // NewDispatcher creates new [Dispatcher]. If start is nil then [protocol.DefaultStrategy] is used.
 func NewDispatcher(client mqtt.Client, strat strategy.AuctioneerStrategy) *Dispatcher {
+	return NewDispatcherWithQueue(client, strat, protocol.DefaultQueueTimeout, protocol.DefaultQueueRetryInterval)
+}
+
+func NewDispatcherWithQueue(client mqtt.Client, strat strategy.AuctioneerStrategy, queueTimeout, retryInterval time.Duration) *Dispatcher {
 	if strat == nil {
 		strat = strategy.ResolveStrategy(protocol.DefaultStrategy)
 	}
-	return &Dispatcher{
-		mqttClient: client,
-		strategy:   strat,
-		sessions:   make(map[string]*AuctionSession),
+	if retryInterval <= 0 {
+		retryInterval = protocol.DefaultQueueRetryInterval
 	}
+	d := &Dispatcher{
+		mqttClient:        client,
+		strategy:          strat,
+		sessions:          make(map[string]*AuctionSession),
+		queueTimeout:      queueTimeout,
+		retryInterval:     retryInterval,
+		queue:             make([]*queuedTask, 0),
+		enqueueNotifyChan: make(chan struct{}, 1),
+		resourceFreedChan: make(chan struct{}, 1),
+		stopChan:          make(chan struct{}),
+	}
+	d.auctionMgr = d
+	go d.queueWorkerLoop()
+	return d
+}
+
+func (d *Dispatcher) Close() {
+	d.stopOnce.Do(func() {
+		close(d.stopChan)
+	})
 }
 
 func (d *Dispatcher) Strategy() strategy.AuctioneerStrategy {
@@ -209,7 +257,7 @@ func (d *Dispatcher) Strategy() strategy.AuctioneerStrategy {
 func (d *Dispatcher) NewAuction(ctx context.Context, task protocol.TaskCFP) (strategy.AuctionSession, func(), error) {
 	session := d.registerSession(task.TaskID, task.OriginClusterID)
 	cleanup := func() {
-		d.removeSession(task.TaskID)
+		d.removeSession(task.TaskID, session)
 	}
 	return session, cleanup, nil
 }
@@ -224,10 +272,12 @@ func (d *Dispatcher) registerSession(taskID, originCluster string) *AuctionSessi
 }
 
 // removeSession removes [AuctionSession] for specified task.
-func (d *Dispatcher) removeSession(taskID string) {
+func (d *Dispatcher) removeSession(taskID string, session *AuctionSession) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.sessions, taskID)
+	if current, exists := d.sessions[taskID]; exists && current == session {
+		delete(d.sessions, taskID)
+	}
 }
 
 // handleBid adds bid extracted from msg to [AuctionSession]. 
@@ -286,6 +336,207 @@ func (d *Dispatcher) handleResult(client mqtt.Client, msg mqtt.Message) {
 			res.TaskID, res.ClusterID, res.Status, res.DurationMs)
 		session.NotifyResult(res)
 	}
+	d.notifyResourcesFreed()
+}
+
+func (d *Dispatcher) notifyResourcesFreed() {
+	select {
+	case d.resourceFreedChan <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Dispatcher) enqueue(item *queuedTask) {
+	d.queueMu.Lock()
+	d.queue = append(d.queue, item)
+	qLen := len(d.queue)
+	d.queueMu.Unlock()
+
+	log.Printf("[QUEUE ENQUEUED] Task %s added to FIFO queue (position: %d, timeout: %v)",
+		item.task.TaskID, qLen, d.queueTimeout)
+
+	select {
+	case d.enqueueNotifyChan <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Dispatcher) evictExpired() {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+
+	if len(d.queue) == 0 {
+		return
+	}
+
+	now := time.Now()
+	kept := d.queue[:0]
+	for _, item := range d.queue {
+		if item.ctx.Err() != nil {
+			item.doneChan <- allocResult{err: item.ctx.Err()}
+			continue
+		}
+		if !now.Before(item.deadline) {
+			log.Printf("[QUEUE TIMEOUT] Task %s expired waiting in FIFO queue", item.task.TaskID)
+			item.doneChan <- allocResult{
+				err: fmt.Errorf("%w: task %s", strategy.ErrQueueTimeout, item.task.TaskID),
+			}
+			continue
+		}
+		kept = append(kept, item)
+	}
+	for i := len(kept); i < len(d.queue); i++ {
+		d.queue[i] = nil
+	}
+	d.queue = kept
+}
+
+func (d *Dispatcher) peekQueue() (*queuedTask, time.Duration) {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+
+	if len(d.queue) == 0 {
+		return nil, 0
+	}
+	first := d.queue[0]
+	wait := time.Until(first.deadline)
+	if d.retryInterval < wait {
+		wait = d.retryInterval
+	}
+	if wait < 0 {
+		wait = 0
+	}
+	return first, wait
+}
+
+func (d *Dispatcher) popQueue(target *queuedTask) bool {
+	d.queueMu.Lock()
+	removed := d.removeLocked(target)
+	d.queueMu.Unlock()
+
+	if removed {
+		select {
+		case d.enqueueNotifyChan <- struct{}{}:
+		default:
+		}
+	}
+	return removed
+}
+
+func (d *Dispatcher) completeQueuedTask(target *queuedTask, res allocResult) bool {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+
+	if d.removeLocked(target) {
+		target.doneChan <- res
+		return true
+	}
+	return false
+}
+
+func (d *Dispatcher) removeLocked(target *queuedTask) bool {
+	for i, item := range d.queue {
+		if item == target {
+			copy(d.queue[i:], d.queue[i+1:])
+			d.queue[len(d.queue)-1] = nil
+			d.queue = d.queue[:len(d.queue)-1]
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Dispatcher) drainQueueOnStop() {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+
+	errClosed := errors.New("dispatcher closed")
+	for i, item := range d.queue {
+		item.doneChan <- allocResult{err: errClosed}
+		d.queue[i] = nil
+	}
+	d.queue = d.queue[:0]
+}
+
+func (d *Dispatcher) processQueue() {
+	for {
+		d.evictExpired()
+
+		item, _ := d.peekQueue()
+		if item == nil {
+			return
+		}
+
+		log.Printf("[QUEUE RETRY] Retrying task %s from front of FIFO queue (remaining TTL: %v)",
+			item.task.TaskID, time.Until(item.deadline).Round(time.Millisecond))
+
+		allocCtx, cancel := context.WithDeadline(item.ctx, item.deadline)
+		alloc, err := d.strategy.Allocate(allocCtx, d.auctionMgr, item.task)
+		cancel()
+
+		if err == nil && alloc != nil {
+			if d.completeQueuedTask(item, allocResult{alloc: alloc}) {
+				log.Printf("[QUEUE ALLOCATED] Queued task %s accepted by cluster %s", item.task.TaskID, alloc.ClusterID)
+			} else if alloc.Cleanup != nil {
+				alloc.Cleanup()
+			}
+			continue
+		}
+
+		if item.ctx.Err() != nil {
+			d.completeQueuedTask(item, allocResult{err: item.ctx.Err()})
+			continue
+		}
+
+		if !time.Now().Before(item.deadline) || errors.Is(err, context.DeadlineExceeded) {
+			if d.completeQueuedTask(item, allocResult{
+				err: fmt.Errorf("%w: task %s", strategy.ErrQueueTimeout, item.task.TaskID),
+			}) {
+				log.Printf("[QUEUE TIMEOUT] Task %s expired in FIFO queue", item.task.TaskID)
+			}
+			continue
+		}
+
+		if strategy.IsNoResourcesError(err) {
+			// Clusters still have no resources; leave task at the front of the FIFO queue and wait.
+			return
+		}
+
+		d.completeQueuedTask(item, allocResult{err: err})
+	}
+}
+
+func (d *Dispatcher) queueWorkerLoop() {
+	defer d.drainQueueOnStop()
+
+	for {
+		d.evictExpired()
+		first, waitDur := d.peekQueue()
+
+		if first == nil {
+			select {
+			case <-d.stopChan:
+				return
+			case <-d.enqueueNotifyChan:
+			case <-d.resourceFreedChan:
+			}
+			continue
+		}
+
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-d.stopChan:
+			timer.Stop()
+			return
+		case <-d.enqueueNotifyChan:
+			timer.Stop()
+		case <-d.resourceFreedChan:
+			timer.Stop()
+			d.processQueue()
+		case <-timer.C:
+			d.processQueue()
+		}
+	}
 }
 
 // handleMQTTRequest starts new goroutine for [Dispatcher.runAuction] for [protocol.TaskCFP] extracted from msg.
@@ -305,7 +556,7 @@ func (d *Dispatcher) handleMQTTRequest(client mqtt.Client, msg mqtt.Message) {
 // If any field of req is not specified then default value will be used for this field.
 func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*protocol.TaskResult, error) {
 	if req.TaskID == "" {
-		req.TaskID = fmt.Sprintf("job-%d", time.Now().UnixNano()/1e6)
+		req.TaskID = fmt.Sprintf("job-%d-%d", time.Now().UnixMilli(), taskSeq.Add(1))
 	}
 	if req.Image == "" {
 		req.Image = defaultTaskImage
@@ -320,7 +571,38 @@ func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*pro
 		req.MinMemMiB = protocol.DefaultTaskMinMemMiB
 	}
 
-	return d.strategy.RunAuction(ctx, d, req)
+	alloc, err := d.strategy.Allocate(ctx, d.auctionMgr, req)
+	if err == nil {
+		return alloc.AwaitResult(ctx)
+	}
+
+	if !strategy.IsNoResourcesError(err) || d.queueTimeout <= 0 {
+		return nil, err
+	}
+
+	item := &queuedTask{
+		task:     req,
+		deadline: time.Now().Add(d.queueTimeout),
+		ctx:      ctx,
+		doneChan: make(chan allocResult, 1),
+	}
+	d.enqueue(item)
+
+	select {
+	case res := <-item.doneChan:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return res.alloc.AwaitResult(ctx)
+	case <-ctx.Done():
+		if !d.popQueue(item) {
+			res := <-item.doneChan
+			if res.alloc != nil && res.alloc.Cleanup != nil {
+				res.alloc.Cleanup()
+			}
+		}
+		return nil, ctx.Err()
+	}
 }
 
 // handleHTTPSubmit runs auction for [protocol.TaskCFP] extracted from r.
@@ -357,14 +639,26 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+func getDurationEnv(key string, fallback time.Duration) time.Duration {
+	if val, ok := os.LookupEnv(key); ok {
+		if d, err := time.ParseDuration(val); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
 func main() {
 	strategyFlag := flag.String("strategy", getEnv("DISPATCHER_STRATEGY", protocol.DefaultStrategy), "Auctioneer strategy: 'fallback' (ranking fallback) or 'reauction'")
 	brokerFlag := flag.String("broker", getEnv("MQTT_BROKER", protocol.DefaultMQTTBroker), "MQTT broker address")
 	httpAddrFlag := flag.String("http", getEnv("HTTP_ADDR", protocol.DefaultHTTPAddr), "HTTP server listen address")
+	queueTimeoutFlag := flag.Duration("queue-timeout", getDurationEnv("QUEUE_TIMEOUT", protocol.DefaultQueueTimeout), "Maximum time a task can wait in queue for cluster resources")
+	queueRetryFlag := flag.Duration("queue-retry", getDurationEnv("QUEUE_RETRY_INTERVAL", protocol.DefaultQueueRetryInterval), "Interval between periodic allocation retries for queued tasks")
 	flag.Parse()
 
 	strat := strategy.ResolveStrategy(*strategyFlag)
-	log.Printf("[INIT] Dispatcher strategy configured: %s (fixed for application lifetime)", strat.Name())
+	log.Printf("[INIT] Dispatcher strategy configured: %s | QueueTimeout: %v | QueueRetry: %v",
+		strat.Name(), *queueTimeoutFlag, *queueRetryFlag)
 
 	mqttUser := getEnv("MQTT_USER", protocol.DefaultMQTTUser)
 	mqttPass := getEnv("MQTT_PASS", protocol.DefaultMQTTPass)
@@ -393,7 +687,7 @@ func main() {
 	})
 
 	client := mqtt.NewClient(opts)
-	dispatcher = NewDispatcher(client, strat)
+	dispatcher = NewDispatcherWithQueue(client, strat, *queueTimeoutFlag, *queueRetryFlag)
 	for {
 		if token := client.Connect(); token.Wait() && token.Error() != nil {
 			log.Printf("[WARN] Initial MQTT connect failed: %v, retrying in %v...", token.Error(), protocol.MQTTRetryInterval)
