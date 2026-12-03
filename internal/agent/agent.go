@@ -17,18 +17,18 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// Agent is responsible for monitoring resource usage on cluster, executing function pods 
+// Agent is responsible for monitoring resource usage on cluster, executing function pods
 // and communication with MQTT broker
 type Agent struct {
-	clusterID      string						// ID of Kubernetes cluster
-	namespace      string						// Kubernetes namespace
-	metricsTimeout time.Duration				// specifies timeout for fetching resource metrics
-	clientset      *kubernetes.Clientset		// set of clients for Kubernetes group
-	reservations   *model.ReservationTracker	// used for keeping track of resource reservation by tasks accepted by Agent
-	execMu         sync.Mutex					// execution mutex
+	clusterID      string                    // ID of Kubernetes cluster
+	namespace      string                    // Kubernetes namespace
+	metricsTimeout time.Duration             // specifies timeout for fetching resource metrics
+	clientset      *kubernetes.Clientset     // set of clients for Kubernetes group
+	reservations   *model.ReservationTracker // used for keeping track of resource reservation by tasks accepted by Agent
+	execMu         sync.Mutex                // execution mutex
 }
 
-// New creates agent based on [Config] and [kubernetes.Clientset]. 
+// New creates agent based on [Config] and [kubernetes.Clientset].
 // If cfg.MetricsTimeout is below 0 then [DefaultMetricsTimeout] is used.
 // If cfg.K8sNamespace is empty string then [DefaultK8sNamespace] is used.
 func New(cfg Config, clientset *kubernetes.Clientset) *Agent {
@@ -61,7 +61,7 @@ func (a *Agent) execTopic() string {
 	return protocol.TopicExecute(a.clusterID)
 }
 
-// handleCFP describes callback for [protocol.TopicCFP]. 
+// handleCFP describes callback for [protocol.TopicCFP].
 // If cluster has sufficient resources [model.BidPayload] gets published to [protocol.TopicBids]
 func (a *Agent) handleCFP(client mqtt.Client, msg mqtt.Message) {
 	var cfp model.TaskCFP
@@ -149,30 +149,15 @@ func (a *Agent) tryAcceptAndReserve(task model.TaskCFP) (bool, string) {
 		return false, fmt.Sprintf("metrics read error: %v", err)
 	}
 
-	if !res.CanFit(task) {
-		return false, fmt.Sprintf("insufficient resources (avail CPU: %dm, Mem: %dMiB, required CPU: %dm, Mem: %dMiB)",
-			res.AvailCPUMilli, res.AvailMemMiB, task.MinCPUMilli, task.MinMemMiB)
-	}
-
-	a.reservations.Reserve(task)
-	return true, ""
+	return a.reservations.ReserveIfFits(res, task)
 }
 
 // runTask executes function pod and publishes [model.TaskResult] to [protocol.TopicResults]
 func (a *Agent) runTask(client mqtt.Client, task model.TaskCFP) {
 	defer a.reservations.Release(task.TaskID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), protocol.DefaultExecutionTimeout)
-	defer cancel()
-
-	status, duration := k8s.ExecuteFunctionPod(ctx, a.clientset, a.namespace, task)
-	res := model.TaskResult{
-		TaskID:     task.TaskID,
-		ClusterID:  a.clusterID,
-		Status:     status,
-		DurationMs: duration,
-	}
+	res := k8s.RunTask(context.Background(), a.clientset, a.namespace, a.clusterID, protocol.DefaultExecutionTimeout, task)
 
 	publishJSON(client, protocol.TopicResults, res)
-	log.Printf("[COMPLETED] Task %s finished with status %s in %dms", task.TaskID, status, duration)
+	log.Printf("[COMPLETED] Task %s finished with status %s in %dms", task.TaskID, res.Status, res.DurationMs)
 }

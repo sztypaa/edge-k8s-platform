@@ -8,29 +8,22 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"dispatcher/strategy"
+	"k8s-mqtt-agent/pkg/envutil"
+	"k8s-mqtt-agent/pkg/mqttutil"
 	"k8s-mqtt-agent/pkg/protocol"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-var taskSeq atomic.Uint64
-
 const (
 	defaultAckChanCapacity    = 16
 	defaultResultChanCapacity = 1
 	defaultDispatcherClientID = "clusterless-central-dispatcher"
-	endpointSubmit            = "/submit"
-
-	defaultTaskImage = "busybox:latest"
 )
-
-var defaultTaskCommand = []string{"sh", "-c", "echo 'Running serverless task...'; sleep 2; echo 'Task done'"}
 
 // AuctionSession is responsible for managing messages related to auction for task specified by taskID.
 type AuctionSession struct {
@@ -555,21 +548,7 @@ func (d *Dispatcher) handleMQTTRequest(client mqtt.Client, msg mqtt.Message) {
 // runAction runs auction according to [strategy.Strategy] specified in [Dispatcher].
 // If any field of req is not specified then default value will be used for this field.
 func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*protocol.TaskResult, error) {
-	if req.TaskID == "" {
-		req.TaskID = fmt.Sprintf("job-%d-%d", time.Now().UnixMilli(), taskSeq.Add(1))
-	}
-	if req.Image == "" {
-		req.Image = defaultTaskImage
-	}
-	if len(req.Command) == 0 {
-		req.Command = defaultTaskCommand
-	}
-	if req.MinCPUMilli == 0 {
-		req.MinCPUMilli = protocol.DefaultTaskMinCPUMilli
-	}
-	if req.MinMemMiB == 0 {
-		req.MinMemMiB = protocol.DefaultTaskMinMemMiB
-	}
+	req.ApplyDefaults()
 
 	alloc, err := d.strategy.Allocate(ctx, d.auctionMgr, req)
 	if err == nil {
@@ -605,69 +584,25 @@ func (d *Dispatcher) runAuction(ctx context.Context, req protocol.TaskCFP) (*pro
 	}
 }
 
-// handleHTTPSubmit runs auction for [protocol.TaskCFP] extracted from r.
-// Only POST requests are accepted.
-func (d *Dispatcher) handleHTTPSubmit(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	var req protocol.TaskCFP
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
-		return
-	}
-
-	res, err := d.runAuction(r.Context(), req)
-	w.Header().Set("Content-Type", "application/json")
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(res)
-}
-
-// getEnv returns value of environmental variable specified by key. If lookup fails fallback is returned. 
-func getEnv(key, fallback string) string {
-	if val, ok := os.LookupEnv(key); ok {
-		return val
-	}
-	return fallback
-}
-
-func getDurationEnv(key string, fallback time.Duration) time.Duration {
-	if val, ok := os.LookupEnv(key); ok {
-		if d, err := time.ParseDuration(val); err == nil && d > 0 {
-			return d
-		}
-	}
-	return fallback
-}
-
 func main() {
-	strategyFlag := flag.String("strategy", getEnv("DISPATCHER_STRATEGY", protocol.DefaultStrategy), "Auctioneer strategy: 'fallback' (ranking fallback) or 'reauction'")
-	brokerFlag := flag.String("broker", getEnv("MQTT_BROKER", protocol.DefaultMQTTBroker), "MQTT broker address")
-	httpAddrFlag := flag.String("http", getEnv("HTTP_ADDR", protocol.DefaultHTTPAddr), "HTTP server listen address")
-	queueTimeoutFlag := flag.Duration("queue-timeout", getDurationEnv("QUEUE_TIMEOUT", protocol.DefaultQueueTimeout), "Maximum time a task can wait in queue for cluster resources")
-	queueRetryFlag := flag.Duration("queue-retry", getDurationEnv("QUEUE_RETRY_INTERVAL", protocol.DefaultQueueRetryInterval), "Interval between periodic allocation retries for queued tasks")
+	strategyFlag := flag.String("strategy", envutil.GetEnv("DISPATCHER_STRATEGY", protocol.DefaultStrategy), "Auctioneer strategy: 'fallback' (ranking fallback) or 'reauction'")
+	brokerFlag := flag.String("broker", envutil.GetEnv("MQTT_BROKER", protocol.DefaultMQTTBroker), "MQTT broker address")
+	httpAddrFlag := flag.String("http", envutil.GetEnv("HTTP_ADDR", protocol.DefaultHTTPAddr), "HTTP server listen address")
+	queueTimeoutFlag := flag.Duration("queue-timeout", envutil.GetDurationEnv("QUEUE_TIMEOUT", protocol.DefaultQueueTimeout), "Maximum time a task can wait in queue for cluster resources")
+	queueRetryFlag := flag.Duration("queue-retry", envutil.GetDurationEnv("QUEUE_RETRY_INTERVAL", protocol.DefaultQueueRetryInterval), "Interval between periodic allocation retries for queued tasks")
 	flag.Parse()
 
 	strat := strategy.ResolveStrategy(*strategyFlag)
 	log.Printf("[INIT] Dispatcher strategy configured: %s | QueueTimeout: %v | QueueRetry: %v",
 		strat.Name(), *queueTimeoutFlag, *queueRetryFlag)
 
-	mqttUser := getEnv("MQTT_USER", protocol.DefaultMQTTUser)
-	mqttPass := getEnv("MQTT_PASS", protocol.DefaultMQTTPass)
+	mqttUser := envutil.GetEnv("MQTT_USER", protocol.DefaultMQTTUser)
+	mqttPass := envutil.GetEnv("MQTT_PASS", protocol.DefaultMQTTPass)
 
 	var dispatcher *Dispatcher
 
-	opts := mqtt.NewClientOptions().AddBroker(*brokerFlag)
-	opts.SetUsername(mqttUser)
-	opts.SetPassword(mqttPass)
+	opts := mqtt.NewClientOptions()
+	mqttutil.ConfigureBroker(opts, *brokerFlag, mqttUser, mqttPass)
 	opts.SetClientID(defaultDispatcherClientID)
 	opts.SetAutoReconnect(true)
 	opts.SetConnectRetry(true)
@@ -688,16 +623,9 @@ func main() {
 
 	client := mqtt.NewClient(opts)
 	dispatcher = NewDispatcherWithQueue(client, strat, *queueTimeoutFlag, *queueRetryFlag)
-	for {
-		if token := client.Connect(); token.Wait() && token.Error() != nil {
-			log.Printf("[WARN] Initial MQTT connect failed: %v, retrying in %v...", token.Error(), protocol.MQTTRetryInterval)
-			time.Sleep(protocol.MQTTRetryInterval)
-			continue
-		}
-		break
-	}
+	_ = mqttutil.ConnectWithRetry(context.Background(), client, protocol.MQTTRetryInterval)
 
-	http.HandleFunc(endpointSubmit, dispatcher.handleHTTPSubmit)
+	http.HandleFunc(protocol.EndpointSubmit, protocol.NewSubmitHTTPHandler(dispatcher.runAuction))
 	log.Printf("[INFO] Dispatcher daemon listening for HTTP requests on %s and MQTT on %s", *httpAddrFlag, protocol.TopicSubmit)
 	if err := http.ListenAndServe(*httpAddrFlag, nil); err != nil {
 		log.Fatalf("[FATAL] HTTP server error: %v", err)
