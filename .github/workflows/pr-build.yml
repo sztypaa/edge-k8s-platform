@@ -22,4 +22,5 @@ jobs:
 
       - run: mkdir -p target
 
-      - run: GOOS=linux GOARCH=${{ matrix.goarch }} go build -o target/agent main.go
+      - run: GOOS=linux GOARCH=${{ matrix.goarch }} go build -o target/centralized-agent ./centralized_agent
+      - run: GOOS=linux GOARCH=${{ matrix.goarch }} go build -o target/distributed-agent ./distributed_agent

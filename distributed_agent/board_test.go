@@ -1,4 +1,4 @@
-package distributed_agent
+package main
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"k8s-mqtt-agent/internal/agent"
+	"k8s-mqtt-agent/internal/config"
 	"k8s-mqtt-agent/internal/model"
 	"k8s-mqtt-agent/pkg/protocol"
 )
@@ -253,7 +253,7 @@ func (b *fakeBus) eventCount() int {
 
 func testConfig(clusterID string) Config {
 	return Config{
-		Config: agent.Config{
+		Config: config.Config{
 			ClusterID: clusterID,
 		},
 		AllowLocalExecution: true,

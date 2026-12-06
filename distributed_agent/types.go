@@ -1,4 +1,4 @@
-package distributed_agent
+package main
 
 import (
 	"context"

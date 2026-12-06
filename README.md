@@ -16,16 +16,18 @@ Zoptymalizowany pod kątem działania na architekturze ARM64 (K3s na Raspberry P
 
 ```text
 edge-k8s-platform/
-├── main.go                    # Inicjalizacja konfiguracji, klienta K8s i start agenta (moduł k8s-mqtt-agent)
+├── centralized_agent/         # Osobny program agenta Etapu I (współpracujący z dispatcherem: CFP, ACK/RES)
+├── distributed_agent/         # Osobny program agenta Etapu II DRAB (zdecentralizowana tablica aukcyjna, bez dispatchera)
 ├── pkg/
-│   └── protocol/              # Wspólny, czysty protokół komunikacyjny (TaskCFP, BidPayload, AckPayload, TaskResult, tematy MQTT)
-├── internal/                  # Wewnętrzne komponenty agenta K8s (zależne od k8s.io)
-│   ├── config/                # Konfiguracja środowiskowa agenta (CLUSTER_ID, KUBECONFIG itp.)
-│   ├── model/                 # Modele wewnętrzne agenta (ClusterResources, ReservationTracker)
-│   ├── k8s/                   # Integracja z Kubernetes API (client, metrics-server, pod executor)
-│   └── agent/                 # Pętla zdarzeń agenta, weryfikacja zasobów i obsługa ACK/RES
-├── dispatcher/                # Niezależny moduł licytatora (własny go.mod, zero zależności od K8s)
-│   ├── go.mod                 # Zależności wyłącznie od MQTT i pkg/protocol
+│   ├── protocol/              # Wspólny protokół komunikacyjny (DTO, stałe, tematy MQTT, handler HTTP /submit)
+│   ├── mqttutil/              # Wspólna konfiguracja połączeń i publikacji MQTT
+│   └── envutil/               # Wspólne wczytywanie zmiennych środowiskowych
+├── internal/                  # Wspólne wewnętrzne komponenty obu agentów K8s (zależne od k8s.io)
+│   ├── config/                # Wspólna konfiguracja bazowa (CLUSTER_ID, KUBECONFIG, MQTT_BROKER)
+│   ├── model/                 # Modele wewnętrzne agenta (ClusterResources, Score, ReservationTracker)
+│   └── k8s/                   # Integracja z Kubernetes API (client, metrics-server, cache, pod executor)
+├── dispatcher/                # Niezależny moduł licytatora
+│   ├── go.mod                
 │   ├── dispatcher.go          # Centralny serwer HTTP/MQTT rozstrzygający licytacje
 │   └── strategy/              # Wymienne strategie licytatora (fallback ranking, re-auction)
 └── tests/                     # Integracyjny zestaw testowy

@@ -1,4 +1,4 @@
-package distributed_agent
+package main
 
 import (
 	"context"
@@ -45,7 +45,13 @@ func New(cfg Config, clientset *kubernetes.Clientset) *Agent {
 	}
 	engine := NewBoardEngine(cfg, cache, executor)
 	transport := NewMQTTTransport(cfg, engine)
-	httpServer := newHTTPServer(cfg.HTTPAddr, engine.SubmitTask)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(protocol.EndpointSubmit, protocol.NewSubmitHTTPHandler(engine.SubmitTask))
+	httpServer := &http.Server{
+		Addr:    cfg.HTTPAddr,
+		Handler: mux,
+	}
 
 	return &Agent{
 		cfg:        cfg,

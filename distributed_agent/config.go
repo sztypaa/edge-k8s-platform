@@ -1,9 +1,9 @@
-package distributed_agent
+package main
 
 import (
 	"time"
 
-	"k8s-mqtt-agent/internal/agent"
+	"k8s-mqtt-agent/internal/config"
 	"k8s-mqtt-agent/pkg/envutil"
 	"k8s-mqtt-agent/pkg/protocol"
 )
@@ -15,7 +15,7 @@ const (
 
 // Config holds configuration for the decentralized DRAB agent.
 type Config struct {
-	agent.Config
+	config.Config
 
 	HTTPAddr               string
 	AllowLocalExecution    bool
@@ -35,7 +35,7 @@ type Config struct {
 
 // LoadConfig loads decentralized agent configuration from environment variables.
 func LoadConfig() Config {
-	base := agent.LoadConfig()
+	base := config.LoadConfig()
 	return Config{
 		Config:                 base,
 		HTTPAddr:               envutil.GetEnv("HTTP_ADDR", protocol.DefaultHTTPAddr),
@@ -57,13 +57,13 @@ func LoadConfig() Config {
 
 func (c Config) withDefaults() Config {
 	if c.ClusterID == "" {
-		c.ClusterID = agent.DefaultClusterID
+		c.ClusterID = config.DefaultClusterID
 	}
 	if c.K8sNamespace == "" {
-		c.K8sNamespace = agent.DefaultK8sNamespace
+		c.K8sNamespace = config.DefaultK8sNamespace
 	}
 	if c.MetricsTimeout <= 0 {
-		c.MetricsTimeout = agent.DefaultMetricsTimeout
+		c.MetricsTimeout = config.DefaultMetricsTimeout
 	}
 	if c.HTTPAddr == "" {
 		c.HTTPAddr = protocol.DefaultHTTPAddr
