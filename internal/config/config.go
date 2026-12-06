@@ -14,7 +14,7 @@ const (
 	DefaultMetricsTimeout = 3 * time.Second // default timeout for fetching resource metrics
 )
 
-// Config groups common agent configuration shared by centralized and distributed agents.
+// Config groups configuration data.
 type Config struct {
 	ClusterID      string        // ID of Kubernetes cluster
 	K8sNamespace   string        // Kubernetes namespace
@@ -23,7 +23,7 @@ type Config struct {
 	MetricsTimeout time.Duration // specifies timeout for fetching resource metrics
 }
 
-// LoadConfig returns [Config] initialized from environment variables with defaults.
+// LoadConfig returns [Config] object initialized with default values.
 func LoadConfig() Config {
 	return Config{
 		ClusterID:      envutil.GetEnv("CLUSTER_ID", DefaultClusterID),

@@ -11,7 +11,7 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-// ConfigureBrokerAddress sets broker address and embedded URL credentials on opts.
+// ConfigureBrokerAddress adds broker to [mqtt.ClientOptions].
 func ConfigureBrokerAddress(opts *mqtt.ClientOptions, broker string) {
 	ConfigureBroker(opts, broker, "", "")
 }
@@ -36,8 +36,8 @@ func ConfigureBroker(opts *mqtt.ClientOptions, broker, user, pass string) {
 	}
 }
 
-// ConnectWithRetry repeatedly attempts to connect client to the MQTT broker until
-// the connection succeeds or ctx is cancelled.
+// ConnectWithRetry will repeatedly try to connect MQTT client to broker with retryInterval until ctx is cancelled.
+// This function is blocking.
 func ConnectWithRetry(ctx context.Context, client mqtt.Client, retryInterval time.Duration) error {
 	for {
 		if ctx.Err() != nil {
@@ -62,14 +62,16 @@ func ConnectWithRetry(ctx context.Context, client mqtt.Client, retryInterval tim
 	}
 }
 
-// SubscribeTopic subscribes client to topic with the given QoS and handler.
+// SubscribeTopic subscribes MQTT client to MQTT topic with handler callback to execute when message is published.
+// This function is blocking.
 func SubscribeTopic(client mqtt.Client, topic string, qos byte, handler mqtt.MessageHandler) error {
 	token := client.Subscribe(topic, qos, handler)
 	token.Wait()
 	return token.Error()
 }
 
-// PublishJSON marshals payload as JSON and publishes it with retained=false.
+// PublishJSON publishes payload to MQTT topic from given client.
+// This function is blocking.
 func PublishJSON(client mqtt.Client, topic string, qos byte, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {

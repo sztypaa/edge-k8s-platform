@@ -6,8 +6,8 @@ import (
 	"net/http"
 )
 
-// NewSubmitHTTPHandler builds a POST /submit HTTP handler shared by the centralized dispatcher
-// and the decentralized DRAB agent.
+// NewSubmitHTTPHandler builds HTTP handler that runs submit for [TaskCFP] extracted from r.
+// Only POST requests are accepted.
 func NewSubmitHTTPHandler(submit func(ctx context.Context, req TaskCFP) (*TaskResult, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

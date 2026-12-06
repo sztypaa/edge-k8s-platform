@@ -75,7 +75,7 @@ type TestHarness struct {
 	results map[string]chan TaskResult
 }
 
-// getEnv returns value of environmental variable specified by key if non-empty, otherwise fallback.
+// getEnv returns value of environmental variable specified by key. If lookup fails fallback is returned.
 func getEnv(key, fallback string) string {
 	if val := envutil.GetEnv(key, ""); val != "" {
 		return val

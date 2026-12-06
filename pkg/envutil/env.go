@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// GetEnv returns the value of the environment variable named by key, or fallback if unset.
+// GetEnv returns value of environmental variable specified by key. If lookup fails fallback is returned.
 func GetEnv(key, fallback string) string {
 	if val, ok := os.LookupEnv(key); ok {
 		return val
