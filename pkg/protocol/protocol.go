@@ -43,10 +43,12 @@ const (
 	DefaultStrategy         = StrategyRankingFallback
 
 	// Default auction timing and retry parameters
-	DefaultBiddingDuration  = 1 * time.Second
-	DefaultAckTimeout       = 3 * time.Second
-	DefaultExecutionTimeout = 2 * time.Minute
-	DefaultMaxReauctions    = 3
+	DefaultBiddingDuration    = 1 * time.Second
+	DefaultAckTimeout         = 3 * time.Second
+	DefaultExecutionTimeout   = 2 * time.Minute
+	DefaultMaxReauctions      = 3
+	DefaultQueueTimeout       = 15 * time.Second
+	DefaultQueueRetryInterval = 2 * time.Second
 
 	// Default task requirements used by the dispatcher when the request leaves them empty
 	DefaultTaskMinCPUMilli = int64(200)
