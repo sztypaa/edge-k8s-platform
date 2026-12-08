@@ -3,3 +3,6 @@
 
 .DS_Store
 .idea/
+
+/deploy/config.yaml
+/deploy/generated/

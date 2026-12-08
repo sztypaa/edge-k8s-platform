@@ -1,0 +1,59 @@
+# Deployment config for tools/configgen. Copy to deploy/config.yaml and adjust.
+# Every value below is optional except clusters[].id; a missing value takes the
+# default used by the code (pkg/protocol, internal/config).
+# Values set in "agent" apply to all clusters, a cluster can override them in its own "agent".
+
+# distributed - Stage II: distributed_agent, agents run DRAB without the dispatcher (default)
+# centralized - Stage I: centralized_agent, the dispatcher runs the auction (fallback/reauction)
+mode: distributed
+
+broker:
+  host: 192.168.1.120
+  port: 1883
+  user: clusterless_admin
+  password: zaq1@WSX
+
+# Used only in centralized mode.
+dispatcher:
+  arch: amd64
+  strategy: fallback          # fallback | reauction
+  http_addr: ":8080"
+  queue_timeout: 15s
+  queue_retry_interval: 2s
+
+agent:
+  namespace: default
+  kubeconfig: /etc/rancher/k3s/k3s.yaml
+  metrics_timeout: 3s
+  install_dir: /home/pi/work/rpi-deploy
+  # Used only in distributed mode.
+  drab:
+    http_addr: ":8080"
+    allow_local_execution: true
+    bidding_window: 250ms
+    rebid_window: 150ms
+    claim_window: 100ms
+    claim_timeout: 350ms
+    queue_timeout: 15s
+    execution_timeout: 2m
+    lease_grace: 5s
+    tombstone_ttl: 5m
+    board_tick: 25ms
+    max_attempts: 3
+    metrics_refresh_interval: 1s
+    local_image_cache_ttl: 30s
+
+# host and ssh_user are used by deploy.sh and bench.env.
+clusters:
+  - id: rpi-1
+    host: 192.168.1.100
+    ssh_user: pi
+    arch: arm64
+  - id: rpi-2
+    host: 192.168.1.110
+    ssh_user: pi
+    arch: arm64
+    # Example override for one cluster (tasks sent to rpi-2 always run on another cluster):
+    # agent:
+    #   drab:
+    #     allow_local_execution: false

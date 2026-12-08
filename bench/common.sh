@@ -44,7 +44,7 @@ mkdir -p "${RESULTS_DIR}"
 (cd "${REPO_DIR}" && go build -o "${LOADGEN}" ./bench/loadgen)
 
 loadgen() {
-  "${LOADGEN}" -dispatcher "${DISPATCHER}" "$@"
+  "${LOADGEN}" -dispatcher "${DISPATCHER}" ${BROKER:+-broker "${BROKER}"} "$@"
 }
 
 # Non-interactive ssh to the Raspberry Pi (same password for ssh and sudo, as in deploy_and_test.sh)

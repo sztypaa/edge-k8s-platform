@@ -86,6 +86,13 @@ Te same skrypty działają z agentami rozproszonymi. Najpierw wgraj `distributed
 export MODE=distributed
 ```
 
+Jeśli agenci zostali wgrani konfiguratorem (`tools/configgen`), te same ustawienia są w `deploy/generated/bench.env`:
+
+```
+set -a; . deploy/generated/bench.env; set +a
+TASK_CMD="..." ./bench/run_b3.sh
+```
+
 Zlecenia trafiają wtedy na zmianę do agentów `http://<adres z WORKERS>:8080` (inny port: `AGENT_PORT`, inne adresy: `DISPATCHER=http://a:8080,http://b:8080`). Dispatcher nie jest potrzebny, a `run_b3.sh` zamiast strategii robi serie z etykietą `drab`.
 
 Najważniejsza różnica w B3: agent rozproszony nie odrzuca zadań, które się nie mieszczą, tylko trzyma je w kolejce do `QUEUE_TIMEOUT` (15 s). Jeśli `B3_CMD` działa dłużej, część zadań skończy się błędem 503 (przekroczony czas w kolejce).

@@ -30,7 +30,9 @@ edge-k8s-platform/
 │   ├── go.mod                
 │   ├── dispatcher.go          # Centralny serwer HTTP/MQTT rozstrzygający licytacje
 │   └── strategy/              # Wymienne strategie licytatora (fallback ranking, re-auction)
-└── tests/                     # Integracyjny zestaw testowy
+├── tools/configgen/           # Generator konfiguracji wdrożenia z pliku YAML/JSON (deploy/config.example.yaml)
+├── bench/                     # Generator obciążenia i benchmarki B1–B3 (oba tryby)
+└── tests/                     # Integracyjny zestaw testowy (agent centralny; drab_test.go dla agentów rozproszonych)
 ```
 
 ### Przepływ działania systemu i protokół dwufazowy (Two-Phase Dispatch)
