@@ -35,6 +35,7 @@ type trace struct {
 	ackCluster   string
 	ackAt        time.Time
 	bestClaim    *protocol.BidRecord
+	claims       int
 }
 
 type observer struct {
@@ -106,35 +107,36 @@ func (o *observer) onBoardEvent(_ mqtt.Client, msg mqtt.Message) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
+	// A withdrawn bid only means the cluster is full at the moment, so it is not
+	// counted as a resignation; the last bid of every cluster is kept.
 	for tid, upd := range ev.UpdatedBids {
-		if t := o.get(tid); t != nil {
-			if upd.Withdraw {
-				t.resignations++
-			} else {
-				bid := protocol.BidPayload{
-					TaskID:      tid,
-					ClusterID:   ev.SenderClusterID,
-					ImageCached: upd.ImageCached,
-					Score:       upd.Score,
-				}
-				updated := false
-				for i := range t.bids {
-					if t.bids[i].ClusterID == ev.SenderClusterID {
-						t.bids[i] = bid
-						updated = true
-						break
-					}
-				}
-				if !updated {
-					t.bids = append(t.bids, bid)
-				}
+		t := o.get(tid)
+		if t == nil || upd.Withdraw {
+			continue
+		}
+		bid := protocol.BidPayload{
+			TaskID:      tid,
+			ClusterID:   ev.SenderClusterID,
+			ImageCached: upd.ImageCached,
+			Score:       upd.Score,
+		}
+		updated := false
+		for i := range t.bids {
+			if t.bids[i].ClusterID == ev.SenderClusterID {
+				t.bids[i] = bid
+				updated = true
+				break
 			}
+		}
+		if !updated {
+			t.bids = append(t.bids, bid)
 		}
 	}
 
 	if ev.Type == protocol.EventTaskTaken {
 		if t := o.get(ev.TaskID); t != nil {
 			t.dispatches = append(t.dispatches, ev.SenderClusterID)
+			t.claims++
 			cand := protocol.BidRecord{
 				ClusterID:   ev.SenderClusterID,
 				Attempt:     ev.Attempt,
@@ -176,9 +178,19 @@ func (r record) row() []string {
 		ackAt = r.trace.ackAt.Format(time.RFC3339Nano)
 	}
 
-	cluster := r.trace.ackCluster
+	cluster := r.result.ClusterID
 	if cluster == "" {
-		cluster = r.result.ClusterID
+		cluster = r.trace.ackCluster
+	}
+
+	// In the distributed mode a resignation is a claim (TASK_TAKEN) that did not end
+	// with the execution: a lost collision or a claim of an earlier attempt.
+	resignations := r.trace.resignations
+	if r.trace.claims > 0 {
+		resignations = r.trace.claims
+		if r.result.Status != "" {
+			resignations--
+		}
 	}
 
 	cached := false
@@ -202,7 +214,7 @@ func (r record) row() []string {
 		strconv.FormatBool(cached),
 		strconv.Itoa(len(r.trace.bids)),
 		strconv.Itoa(len(r.trace.dispatches)),
-		strconv.Itoa(r.trace.resignations),
+		strconv.Itoa(resignations),
 		ackAt,
 		r.doneAt.Format(time.RFC3339Nano),
 		r.err,
@@ -308,7 +320,7 @@ func writeCSV(path string, records []record) error {
 }
 
 func main() {
-	dispatcher := flag.String("dispatcher", "http://127.0.0.1:8080", "dispatcher address")
+	dispatcher := flag.String("dispatcher", "http://127.0.0.1:8080", "dispatcher address; for distributed agents a comma separated list, tasks are sent to them in turn")
 	broker := flag.String("broker", protocol.DefaultMQTTBroker, "MQTT broker address")
 	user := flag.String("user", protocol.DefaultMQTTUser, "MQTT user")
 	pass := flag.String("pass", protocol.DefaultMQTTPass, "MQTT password")
@@ -345,7 +357,17 @@ func main() {
 	cmd := strings.Fields(*command)
 	runID := time.Now().Unix()
 
-	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v)", *tasks, *dispatcher, *label, *burst)
+	var targets []string
+	for _, t := range strings.Split(*dispatcher, ",") {
+		if t = strings.TrimRight(strings.TrimSpace(t), "/"); t != "" {
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 {
+		log.Fatal("[FATAL] -dispatcher is empty")
+	}
+
+	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v)", *tasks, strings.Join(targets, ", "), *label, *burst)
 
 	records := make([]record, *tasks)
 	var wg sync.WaitGroup
@@ -360,13 +382,13 @@ func main() {
 		obs.track(task.TaskID)
 
 		wg.Add(1)
-		go func(i int, task protocol.TaskCFP) {
+		go func(i int, task protocol.TaskCFP, target string) {
 			defer wg.Done()
-			records[i] = submit(httpClient, *dispatcher, task, *label)
+			records[i] = submit(httpClient, target, task, *label)
 			r := records[i]
-			log.Printf("[DONE] %s | %s | HTTP %d | %s | %dms %s",
-				task.TaskID, task.Image, r.httpStatus, r.result.Status, r.doneAt.Sub(r.submittedAt).Milliseconds(), r.err)
-		}(i, task)
+			log.Printf("[DONE] %s | %s | %s | HTTP %d | %s | %dms %s",
+				task.TaskID, target, task.Image, r.httpStatus, r.result.Status, r.doneAt.Sub(r.submittedAt).Milliseconds(), r.err)
+		}(i, task, targets[i%len(targets)])
 
 		if !*burst && i < *tasks-1 {
 			time.Sleep(time.Duration(rng.ExpFloat64() / *rate * float64(time.Second)))

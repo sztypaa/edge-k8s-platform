@@ -2,10 +2,10 @@
 
 | Plik | Co robi |
 | --- | --- |
-| `loadgen/` | wysyła zlecenia do dispatchera przez HTTP i podsłuchuje MQTT (oferty, wysłania zadania, ACK/RES), wynik każdego zadania zapisuje do CSV |
+| `loadgen/` | wysyła zlecenia przez HTTP do dispatchera albo po kolei do agentów rozproszonych i podsłuchuje MQTT (oferty, wysłania zadania, ACK/RES, zdarzenia DRAB), wynik każdego zadania zapisuje do CSV |
 | `run_b1.sh` | B1 – zimny i ciepły start |
 | `run_b2.sh` | B2 – czy funkcja celu wysyła zadania tam, gdzie jest obraz |
-| `run_b3.sh` | B3 – wiele zadań naraz, `fallback` kontra `reauction` |
+| `run_b3.sh` | B3 – wiele zadań naraz, `fallback` kontra `reauction` (w trybie rozproszonym: DRAB) |
 | `common.sh` | wspólne ustawienia skryptów |
 
 ## Po co te testy
@@ -78,11 +78,25 @@ bash bench/run_b3.sh
 
 Jeśli Raspberry mają inną liczbę rdzeni niż 4, zmień `CPU` (np. `CPU=1200 bash bench/run_b3.sh` dla 2 rdzeni).
 
+## Tryb rozproszony (Etap II, DRAB)
+
+Te same skrypty działają z agentami rozproszonymi. Najpierw wgraj `distributed_agent` na oba Raspberry (opis w `distributed_agent/README.md`), potem ustaw na VM:
+
+```
+export MODE=distributed
+```
+
+Zlecenia trafiają wtedy na zmianę do agentów `http://<adres z WORKERS>:8080` (inny port: `AGENT_PORT`, inne adresy: `DISPATCHER=http://a:8080,http://b:8080`). Dispatcher nie jest potrzebny, a `run_b3.sh` zamiast strategii robi serie z etykietą `drab`.
+
+Najważniejsza różnica w B3: agent rozproszony nie odrzuca zadań, które się nie mieszczą, tylko trzyma je w kolejce do `QUEUE_TIMEOUT` (15 s). Jeśli `B3_CMD` działa dłużej, część zadań skończy się błędem 503 (przekroczony czas w kolejce).
+
+Wyniki trafiają do `~/bench-results/distributed`, osobno od wyników Etapu I (`~/bench-results`), a pliki CSV mają te same nazwy i kolumny.
+
 ## Wyniki
 
 Skopiuj wyniki z VM na swój komputer:
 ```
-scp main-kubernetes@192.168.1.120:~/bench-results/*.csv .
+scp -r main-kubernetes@192.168.1.120:~/bench-results .
 ```
 
 W B3 na jednym klastrze nie może działać naraz więcej niż jedno zadanie (kolumny `cluster`, `ack_at`, `done_at`). Inaczej klaster przyjął więcej, niż mieści.
@@ -93,12 +107,12 @@ W B3 na jednym klastrze nie może działać naraz więcej niż jedno zadanie (ko
 | --- | --- |
 | `label` | etykieta serii (`cold`/`warm`, `b2`, nazwa strategii) |
 | `total_ms` | czas od wysłania zlecenia do odpowiedzi dispatchera |
-| `ack_ms` | czas od wysłania zlecenia do ACK klastra, który wykonał zadanie |
+| `ack_ms` | czas od wysłania zlecenia do ACK klastra, który wykonał zadanie (w DRAB: do zgłoszenia `TASK_TAKEN`) |
 | `pod_ms` | czas działania poda według agenta, razem z pobraniem obrazu |
 | `status` | `Succeeded`, `Failed`, `Timeout`, `FailedToCreate`; puste, gdy dispatcher odrzucił zadanie |
 | `cluster` | klaster, który wykonał zadanie |
 | `image_cached` | czy ten klaster miał obraz w chwili składania oferty |
-| `bids` | liczba ofert (przy `reauction` ze wszystkich licytacji tego zadania) |
-| `dispatches` | ile razy zadanie zostało wysłane do klastra |
-| `resignations` | ile razy klaster odpowiedział RES |
+| `bids` | liczba ofert (przy `reauction` ze wszystkich licytacji tego zadania; w DRAB liczba klastrów, które złożyły ofertę) |
+| `dispatches` | ile razy zadanie zostało wysłane do klastra (w DRAB: liczba zgłoszeń `TASK_TAKEN`) |
+| `resignations` | ile razy klaster odpowiedział RES (w DRAB: zgłoszenia `TASK_TAKEN`, po których zadanie nie zostało wykonane, np. przegrana kolizja) |
 | `error` | treść błędu, gdy zadanie zostało odrzucone |

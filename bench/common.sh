@@ -8,8 +8,31 @@ export PATH="/usr/local/go/bin:${HOME}/go/bin:/snap/bin:${PATH}"
 
 REGISTRY="${REGISTRY:-sztypaa/rpi-task}"
 read -r -a WORKERS <<< "${WORKERS:-pi@192.168.1.100 pi@192.168.1.110}"
-DISPATCHER="${DISPATCHER:-http://127.0.0.1:8080}"
-RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results}"
+
+# MODE=centralized: tasks go to the dispatcher on the VM (Stage I).
+# MODE=distributed: tasks go to the distributed agents on the Raspberry Pi in turn (Stage II, DRAB).
+MODE="${MODE:-centralized}"
+case "${MODE}" in
+  centralized)
+    DISPATCHER="${DISPATCHER:-http://127.0.0.1:8080}"
+    RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results}"
+    ;;
+  distributed)
+    if [[ -z "${DISPATCHER:-}" ]]; then
+      agents=()
+      for worker in "${WORKERS[@]}"; do
+        agents+=("http://${worker#*@}:${AGENT_PORT:-8080}")
+      done
+      DISPATCHER="$(IFS=,; echo "${agents[*]}")"
+    fi
+    # Stage II results are kept apart from Stage I
+    RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results/distributed}"
+    ;;
+  *)
+    echo "MODE must be centralized or distributed, got '${MODE}'" >&2
+    exit 1
+    ;;
+esac
 LOADGEN=/tmp/loadgen-bin
 
 if [[ -z "${TASK_CMD:-}" ]]; then
