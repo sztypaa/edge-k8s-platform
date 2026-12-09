@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,5 +117,69 @@ func TestDistributedExpiredTaskCountsAllClaims(t *testing.T) {
 		trace: *obs.traces["t1"]}
 	if got := column(rec, "resignations"); got != "1" {
 		t.Errorf("resignations = %q, want 1", got)
+	}
+}
+
+func TestDoubleExecutionIsCounted(t *testing.T) {
+	obs := &observer{traces: make(map[string]*trace)}
+	obs.track("t1")
+	board := func(ev protocol.BoardEvent) { obs.onBoardEvent(nil, msg(t, protocol.TopicBoardEvents, ev)) }
+
+	done := protocol.BoardEvent{Type: protocol.EventTaskCompleted, EventID: "rpi-1-1", SenderClusterID: "rpi-1", TaskID: "t1", Attempt: 1}
+	board(done)
+	board(done) // QoS 1 redelivery of the same event
+	board(protocol.BoardEvent{Type: protocol.EventTaskCompleted, EventID: "rpi-2-7", SenderClusterID: "rpi-2", TaskID: "t1", Attempt: 1})
+
+	rec := record{task: protocol.TaskCFP{TaskID: "t1"}, submittedAt: time.Now(), doneAt: time.Now(), httpStatus: 200,
+		result: protocol.TaskResult{TaskID: "t1", ClusterID: "rpi-1", Status: protocol.TaskStatusSucceeded},
+		trace:  *obs.traces["t1"]}
+	if got := column(rec, "executions"); got != "2" {
+		t.Errorf("executions = %q, want 2", got)
+	}
+	if s := summary("x", []record{rec}); !strings.Contains(s, "double_executions=1") {
+		t.Errorf("summary does not report the double execution: %s", s)
+	}
+}
+
+func TestCentralizedExecutionFromAck(t *testing.T) {
+	obs := &observer{traces: make(map[string]*trace)}
+	obs.track("t1")
+	obs.onAck(nil, msg(t, protocol.TopicAck, protocol.AckPayload{TaskID: "t1", ClusterID: "rpi-1", Status: protocol.AckStatusResigned}))
+	obs.onAck(nil, msg(t, protocol.TopicAck, protocol.AckPayload{TaskID: "t1", ClusterID: "rpi-2", Status: protocol.AckStatusAccepted}))
+	rec := record{task: protocol.TaskCFP{TaskID: "t1"}, submittedAt: time.Now(), doneAt: time.Now(), trace: *obs.traces["t1"]}
+	if got := column(rec, "executions"); got != "1" {
+		t.Errorf("executions = %q, want 1", got)
+	}
+}
+
+func TestPercentile(t *testing.T) {
+	v := []int64{50, 10, 40, 20, 30}
+	if p := percentile(v, 50); p != 30 {
+		t.Errorf("median = %d, want 30", p)
+	}
+	if p := percentile(v, 95); p != 50 {
+		t.Errorf("p95 = %d, want 50", p)
+	}
+	if p := percentile(nil, 50); p != 0 {
+		t.Errorf("empty = %d", p)
+	}
+}
+
+func TestAppendRefusesOldHeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.csv")
+	old := "label,task_id,image,submitted_at,total_ms,ack_ms,pod_ms,http_status,status,cluster,image_cached,bids,dispatches,resignations,ack_at,done_at,error\n"
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCSV(path, nil); err == nil {
+		t.Fatal("expected an error for a CSV with the old columns")
+	}
+
+	fresh := filepath.Join(t.TempDir(), "new.csv")
+	if err := writeCSV(fresh, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCSV(fresh, nil); err != nil {
+		t.Fatalf("appending to a file with the current header failed: %v", err)
 	}
 }

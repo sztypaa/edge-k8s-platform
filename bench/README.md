@@ -2,10 +2,11 @@
 
 | Plik | Co robi |
 | --- | --- |
-| `loadgen/` | wysyła zlecenia przez HTTP do dispatchera albo po kolei do agentów rozproszonych i podsłuchuje MQTT (oferty, wysłania zadania, ACK/RES, zdarzenia DRAB), wynik każdego zadania zapisuje do CSV |
+| `loadgen/` | wysyła zlecenia przez HTTP do dispatchera albo po kolei do agentów rozproszonych (losowo w czasie, `-burst` naraz albo `-sequential` jedno po drugim) i podsłuchuje MQTT (oferty, wysłania zadania, ACK/RES, zdarzenia DRAB); wynik każdego zadania zapisuje do CSV, a na końcu wypisuje podsumowanie serii |
 | `run_b1.sh` | B1 – zimny i ciepły start |
 | `run_b2.sh` | B2 – czy funkcja celu wysyła zadania tam, gdzie jest obraz |
 | `run_b3.sh` | B3 – wiele zadań naraz, `fallback` kontra `reauction` (w trybie rozproszonym: DRAB) |
+| `run_b5.sh` | B5 – wpływ warunków sieci między klastrami (opóźnienie, jitter, utrata pakietów) i podwójne wykonania |
 | `common.sh` | wspólne ustawienia skryptów |
 
 ## Po co te testy
@@ -15,12 +16,13 @@
 | B1 | ile kosztuje pobranie obrazu, czyli dlaczego opłaca się wysyłać zadanie tam, gdzie obraz już jest | zimny start rośnie z rozmiarem obrazu (od 7,5 s do 106 s dla 525 MB), ciepły trwa ok. 5 s |
 | B2 | czy funkcja celu wysyła zadanie na węzeł, który ma już obraz | 86% wykonanych zadań trafiło na węzeł z obrazem (losowy wybór dałby ok. 50%), wykonane 80 z 90 zadań |
 | B3 | czy przy przeciążeniu żaden klaster nie przyjmie więcej zadań, niż mieści, i która strategia szybciej przydziela lub odrzuca zadanie | maks. 1 zadanie naraz na klaster, `fallback` szybszy od `reauction` (ACK 1,2 s wobec 1,6 s, odrzucenie 1,9 s wobec 3,9 s) |
+| B5 | jak gorsza sieć między klastrami wydłuża przydział i wykonanie zadania oraz czy przy opóźnieniach zadanie nie wykona się dwa razy | do zrobienia |
 
 Skrypty uruchamia się na VM. Obrazy testowe są na Docker Hubie (`sztypaa/rpi-task`, arm64):
 
 | Obraz | Rozmiar | Test |
 | --- | --- | --- |
-| `light` | 80 KB | B3 |
+| `light` | 80 KB | B3, B5 |
 | `size-50`, `size-100`, `size-250`, `size-500` | 52, 105, 262, 525 MB | B1 |
 | `fn-a`, `fn-b`, `fn-c`, `fn-d` | po 105 MB, różne dane | B2 |
 
@@ -78,6 +80,37 @@ bash bench/run_b3.sh
 
 Jeśli Raspberry mają inną liczbę rdzeni niż 4, zmień `CPU` (np. `CPU=1200 bash bench/run_b3.sh` dla 2 rdzeni).
 
+## B5 – warunki sieci między klastrami
+
+Działa w obu trybach, ale jest pomyślany dla agentów rozproszonych (opis trybu niżej):
+
+```
+set -a; . deploy/generated/bench.env; set +a
+SSH_PASS=<hasło pi> TASK_CMD="..." bash bench/run_b5.sh
+```
+
+Scenariusze pochodzą z pracy Michalke i in. (2025), *Evaluating the Impact of Inter-Cluster Communications in Edge Computing*, tabela III. Nazwa scenariusza to dodatkowy czas RTT między dwoma węzłami, a na każdym Raspberry `netem` dodaje połowę tego opóźnienia, jitter i utratę pakietów:
+
+| Scenariusz | Opóźnienie | Jitter | Utrata |
+| --- | --- | --- | --- |
+| `lcl` | +0 ms | +0 ms | 0% |
+| `edg2.5` | +1,25 ms | +0,25 ms | 0,02% |
+| `edg5` | +2,5 ms | +0,5 ms | 0,04% |
+| `edg10` | +5 ms | +1 ms | 0,08% |
+| `edg15` | +7,5 ms | +1,5 ms | 0,12% |
+| `edg20` | +10 ms | +2 ms | 0,16% |
+| `edg100` | +50 ms | +10 ms | 0,8% |
+
+`edg100` nie ma w pracy, jest dopisany tą samą regułą (opóźnienie = RTT/2, jitter = RTT/10, utrata 0,008% na każdą ms RTT). Sprawdza warunki, w których opóźnienia zbliżają się do okien czasowych agentów rozproszonych (`CLAIM_WINDOW` = 100 ms).
+
+W każdym scenariuszu skrypt robi `REPEAT` (3) razy:
+- serię `SEQ_TASKS` (20) zadań wysyłanych jedno po drugim, jak w pracy Michalke (40 sekwencyjnych żądań), która mierzy czas przydziału (`ack_ms`) i całkowity czas odpowiedzi,
+- serię `BURST_TASKS` (10) zadań naraz po `BURST_CPU` (1000m), w której klastry konkurują o zadania, a loadgen liczy podwójne wykonania (kolumna `executions`).
+
+`netem` działa na interfejsie, przez który Raspberry łączy się z brokerem (inny: `NETEM_IFACE`), a po zakończeniu skryptu, także po błędzie albo Ctrl+C, jest usuwany. Wynik każdej serii jest w `b5.csv`, a jednolinijkowe podsumowanie (mediana i p95 czasu, liczba podwójnych wykonań) wypisuje się na końcu.
+
+Żeby sprawdzić granicę protokołu, można zmniejszyć okno kolizji w konfiguratorze (np. `claim_window: 30ms`), wgrać agentów i powtórzyć `SCENARIOS="edg20 edg100" bash bench/run_b5.sh`.
+
 ## Tryb rozproszony (Etap II, DRAB)
 
 Te same skrypty działają z agentami rozproszonymi. Najpierw wgraj `distributed_agent` na oba Raspberry (opis w `distributed_agent/README.md`), potem ustaw na VM:
@@ -98,6 +131,8 @@ Zlecenia trafiają wtedy na zmianę do agentów `http://<adres z WORKERS>:8080` 
 Najważniejsza różnica w B3: agent rozproszony nie odrzuca zadań, które się nie mieszczą, tylko trzyma je w kolejce do `QUEUE_TIMEOUT` (15 s). Jeśli `B3_CMD` działa dłużej, część zadań skończy się błędem 503 (przekroczony czas w kolejce).
 
 Wyniki trafiają do `~/bench-results/distributed`, osobno od wyników Etapu I (`~/bench-results`), a pliki CSV mają te same nazwy i kolumny.
+
+Loadgen nie dopisuje wierszy do pliku CSV ze starszą listą kolumn (sprzed kolumny `executions`). Stare wyniki trzeba przenieść albo ustawić inny `RESULTS_DIR`.
 
 ## Wyniki
 
@@ -123,3 +158,4 @@ W B3 na jednym klastrze nie może działać naraz więcej niż jedno zadanie (ko
 | `dispatches` | ile razy zadanie zostało wysłane do klastra (w DRAB: liczba zgłoszeń `TASK_TAKEN`) |
 | `resignations` | ile razy klaster odpowiedział RES (w DRAB: zgłoszenia `TASK_TAKEN`, po których zadanie nie zostało wykonane, np. przegrana kolizja) |
 | `error` | treść błędu, gdy zadanie zostało odrzucone |
+| `executions` | na ilu klastrach zadanie zostało wykonane (ACK w trybie centralnym, `TASK_COMPLETED` w DRAB); więcej niż 1 oznacza podwójne wykonanie |

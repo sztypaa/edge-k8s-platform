@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared settings for run_b1.sh, run_b2.sh and run_b3.sh. Run them on the VM.
+# Shared settings for run_b1.sh ... run_b5.sh. Run them on the VM.
 set -euo pipefail
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

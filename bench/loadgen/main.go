@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,11 +37,20 @@ type trace struct {
 	ackAt        time.Time
 	bestClaim    *protocol.BidRecord
 	claims       int
+	executors    map[string]bool // clusters that ran the task; more than one means double execution
+}
+
+func (t *trace) executedOn(clusterID string) {
+	if t.executors == nil {
+		t.executors = make(map[string]bool)
+	}
+	t.executors[clusterID] = true
 }
 
 type observer struct {
 	mu     sync.Mutex
 	traces map[string]*trace
+	seen   map[string]bool // board event IDs, a QoS 1 redelivery is counted once
 }
 
 func (o *observer) track(taskID string) {
@@ -93,6 +103,7 @@ func (o *observer) onAck(_ mqtt.Client, msg mqtt.Message) {
 	if ack.Status == protocol.AckStatusAccepted {
 		t.ackCluster = ack.ClusterID
 		t.ackAt = now
+		t.executedOn(ack.ClusterID)
 	} else {
 		t.resignations++
 	}
@@ -106,6 +117,22 @@ func (o *observer) onBoardEvent(_ mqtt.Client, msg mqtt.Message) {
 	now := time.Now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
+
+	if ev.EventID != "" {
+		if o.seen == nil {
+			o.seen = make(map[string]bool)
+		}
+		if o.seen[ev.EventID] {
+			return
+		}
+		o.seen[ev.EventID] = true
+	}
+
+	if ev.Type == protocol.EventTaskCompleted {
+		if t := o.get(ev.TaskID); t != nil {
+			t.executedOn(ev.SenderClusterID)
+		}
+	}
 
 	// A withdrawn bid only means the cluster is full at the moment, so it is not
 	// counted as a resignation; the last bid of every cluster is kept.
@@ -168,6 +195,7 @@ type record struct {
 var csvHeader = []string{
 	"label", "task_id", "image", "submitted_at", "total_ms", "ack_ms", "pod_ms", "http_status", "status",
 	"cluster", "image_cached", "bids", "dispatches", "resignations", "ack_at", "done_at", "error",
+	"executions",
 }
 
 func (r record) row() []string {
@@ -218,6 +246,7 @@ func (r record) row() []string {
 		ackAt,
 		r.doneAt.Format(time.RFC3339Nano),
 		r.err,
+		strconv.Itoa(len(r.trace.executors)),
 	}
 }
 
@@ -296,8 +325,30 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 	return client, nil
 }
 
+// checkHeader refuses to append rows to a CSV written by an older loadgen with other columns.
+func checkHeader(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	header, err := csv.NewReader(f).Read()
+	if err != nil {
+		return nil
+	}
+	if strings.Join(header, ",") != strings.Join(csvHeader, ",") {
+		return fmt.Errorf("%s has different columns (written by an older loadgen), use a new -out file", path)
+	}
+	return nil
+}
+
 func writeCSV(path string, records []record) error {
 	_, statErr := os.Stat(path)
+	if statErr == nil {
+		if err := checkHeader(path); err != nil {
+			return err
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
@@ -327,6 +378,8 @@ func main() {
 	tasks := flag.Int("tasks", 1, "number of tasks to submit")
 	rate := flag.Float64("rate", 0.5, "average number of tasks per second (Poisson arrivals)")
 	burst := flag.Bool("burst", false, "submit all tasks at once")
+	sequential := flag.Bool("sequential", false, "submit the next task only after the previous one finished")
+	linger := flag.Duration("linger", 2*time.Second, "how long to keep listening to MQTT after the last response (late events, double executions)")
 	images := flag.String("images", "", "comma separated images, the first one is the most popular")
 	alpha := flag.Float64("zipf", 0.75, "Zipf exponent for choosing images")
 	command := flag.String("cmd", "", "command run in the container, split on spaces")
@@ -339,6 +392,9 @@ func main() {
 
 	if *images == "" || *command == "" {
 		log.Fatal("[FATAL] -images and -cmd are required")
+	}
+	if *burst && *sequential {
+		log.Fatal("[FATAL] -burst and -sequential cannot be used together")
 	}
 	if !validLabel.MatchString(*label) {
 		log.Fatalf("[FATAL] Invalid label %q: it is part of the pod name, use lowercase letters, digits and '-' (max 32 characters)", *label)
@@ -367,7 +423,7 @@ func main() {
 		log.Fatal("[FATAL] -dispatcher is empty")
 	}
 
-	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v)", *tasks, strings.Join(targets, ", "), *label, *burst)
+	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v, sequential: %v)", *tasks, strings.Join(targets, ", "), *label, *burst, *sequential)
 
 	records := make([]record, *tasks)
 	var wg sync.WaitGroup
@@ -390,12 +446,15 @@ func main() {
 				task.TaskID, target, task.Image, r.httpStatus, r.result.Status, r.doneAt.Sub(r.submittedAt).Milliseconds(), r.err)
 		}(i, task, targets[i%len(targets)])
 
-		if !*burst && i < *tasks-1 {
+		switch {
+		case *sequential:
+			wg.Wait()
+		case !*burst && i < *tasks-1:
 			time.Sleep(time.Duration(rng.ExpFloat64() / *rate * float64(time.Second)))
 		}
 	}
 	wg.Wait()
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(*linger)
 	mqttClient.Disconnect(250)
 
 	obs.mu.Lock()
@@ -408,4 +467,38 @@ func main() {
 		log.Fatalf("[FATAL] Failed to write %s: %v", *out, err)
 	}
 	log.Printf("[INFO] Results appended to %s", *out)
+	log.Print(summary(*label, records))
+}
+
+// summary is one line per run: how many tasks succeeded, response times and double executions.
+func summary(label string, records []record) string {
+	var totals, acks []int64
+	ok, doubled := 0, 0
+	for _, r := range records {
+		if r.httpStatus == http.StatusOK && r.result.Status == protocol.TaskStatusSucceeded {
+			ok++
+			totals = append(totals, r.doneAt.Sub(r.submittedAt).Milliseconds())
+			if !r.trace.ackAt.IsZero() {
+				acks = append(acks, r.trace.ackAt.Sub(r.submittedAt).Milliseconds())
+			}
+		}
+		if len(r.trace.executors) > 1 {
+			doubled++
+		}
+	}
+	return fmt.Sprintf("[SUMMARY] label=%s succeeded=%d/%d total_ms_median=%d total_ms_p95=%d ack_ms_median=%d double_executions=%d",
+		label, ok, len(records), percentile(totals, 50), percentile(totals, 95), percentile(acks, 50), doubled)
+}
+
+func percentile(values []int64, p int) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]int64(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	idx := (p*len(sorted)+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	return sorted[idx]
 }
