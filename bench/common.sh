@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared settings for run_b1.sh ... run_b5.sh. Run them on the VM.
+# Shared settings for run_b1.sh ... run_b6.sh. Run them on the VM.
 set -euo pipefail
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +50,7 @@ loadgen() {
 # Non-interactive ssh to the Raspberry Pi (same password for ssh and sudo, as in deploy_and_test.sh)
 setup_ssh() {
   if [[ -z "${SSH_PASS:-}" ]]; then
-    echo "Set SSH_PASS (password of user pi), it is needed to remove images from the Raspberry Pi" >&2
+    echo "Set SSH_PASS (password of user pi), it is needed for ssh and sudo on the Raspberry Pi" >&2
     exit 1
   fi
   ASKPASS_SCRIPT="$(mktemp)"

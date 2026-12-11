@@ -31,7 +31,7 @@ edge-k8s-platform/
 │   ├── dispatcher.go          # Centralny serwer HTTP/MQTT rozstrzygający licytacje
 │   └── strategy/              # Wymienne strategie licytatora (fallback ranking, re-auction)
 ├── tools/configgen/           # Generator konfiguracji wdrożenia z pliku YAML/JSON (deploy/config.example.yaml)
-├── bench/                     # Generator obciążenia i benchmarki B1–B3 (oba tryby)
+├── bench/                     # Generator obciążenia i benchmarki B1–B6 (oba tryby)
 └── tests/                     # Integracyjny zestaw testowy (agent centralny; drab_test.go dla agentów rozproszonych)
 ```
 

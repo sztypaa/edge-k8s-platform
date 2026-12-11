@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s-mqtt-agent/pkg/protocol"
@@ -189,6 +192,7 @@ type record struct {
 	httpStatus  int
 	result      protocol.TaskResult
 	err         string
+	notSent     bool // no connection to the agent, so the task was not submitted
 	trace       trace
 }
 
@@ -258,6 +262,8 @@ func submit(client *http.Client, url string, task protocol.TaskCFP, label string
 	rec.doneAt = time.Now()
 	if err != nil {
 		rec.err = err.Error()
+		var opErr *net.OpError
+		rec.notSent = errors.As(err, &opErr) && opErr.Op == "dial"
 		return rec
 	}
 	defer resp.Body.Close()
@@ -272,6 +278,24 @@ func submit(client *http.Client, url string, task protocol.TaskCFP, label string
 		rec.err = "invalid response: " + err.Error()
 	}
 	return rec
+}
+
+// submitToAny sends the task to targets[first]. When there is no connection to that agent,
+// the task goes to the next one, like a client that knows the addresses of all clusters.
+func submitToAny(client *http.Client, targets []string, first int, task protocol.TaskCFP, label string) (record, string) {
+	start := time.Now()
+	var rec record
+	var target string
+	for k := range targets {
+		target = targets[(first+k)%len(targets)]
+		rec = submit(client, target, task, label)
+		if !rec.notSent {
+			break
+		}
+		log.Printf("[WARN] No connection to %s, %s goes to the next agent", target, task.TaskID)
+	}
+	rec.submittedAt = start
+	return rec, target
 }
 
 func zipfWeights(n int, alpha float64) []float64 {
@@ -321,6 +345,27 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 			client.Disconnect(250)
 			return nil, fmt.Errorf("subscribe %s: %w", topic, token.Error())
 		}
+	}
+	return client, nil
+}
+
+// countMessages counts every MQTT message of the system (all clusterless/ topics), it is the
+// overhead of the protocol. A separate client, so no message is counted twice.
+func countMessages(broker, user, pass string, count *atomic.Int64) (mqtt.Client, error) {
+	opts := mqtt.NewClientOptions()
+	opts.AddBroker(broker)
+	opts.SetUsername(user)
+	opts.SetPassword(pass)
+	opts.SetClientID(fmt.Sprintf("loadgen-%d-count", os.Getpid()))
+
+	client := mqtt.NewClient(opts)
+	if token := client.Connect(); token.Wait() && token.Error() != nil {
+		return nil, token.Error()
+	}
+	handler := func(mqtt.Client, mqtt.Message) { count.Add(1) }
+	if token := client.Subscribe("clusterless/#", protocol.MQTTQoS, handler); token.Wait() && token.Error() != nil {
+		client.Disconnect(250)
+		return nil, fmt.Errorf("subscribe clusterless/#: %w", token.Error())
 	}
 	return client, nil
 }
@@ -380,6 +425,7 @@ func main() {
 	burst := flag.Bool("burst", false, "submit all tasks at once")
 	sequential := flag.Bool("sequential", false, "submit the next task only after the previous one finished")
 	linger := flag.Duration("linger", 2*time.Second, "how long to keep listening to MQTT after the last response (late events, double executions)")
+	idle := flag.Duration("idle", 0, "count MQTT messages this long before the first task (traffic without tasks)")
 	images := flag.String("images", "", "comma separated images, the first one is the most popular")
 	alpha := flag.Float64("zipf", 0.75, "Zipf exponent for choosing images")
 	command := flag.String("cmd", "", "command run in the container, split on spaces")
@@ -405,6 +451,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("[FATAL] MQTT connection failed: %v", err)
 	}
+	var messages atomic.Int64
+	countClient, err := countMessages(*broker, *user, *pass, &messages)
+	if err != nil {
+		log.Fatalf("[FATAL] MQTT connection failed: %v", err)
+	}
 
 	imageList := strings.Split(*images, ",")
 	weights := zipfWeights(len(imageList), *alpha)
@@ -423,6 +474,13 @@ func main() {
 		log.Fatal("[FATAL] -dispatcher is empty")
 	}
 
+	if *idle > 0 {
+		log.Printf("[INFO] Counting MQTT messages for %s without tasks", *idle)
+		time.Sleep(*idle)
+		log.Printf("[IDLE] label=%s mqtt_msgs_per_min=%.1f", *label, float64(messages.Load())/idle.Minutes())
+	}
+	messagesBefore := messages.Load()
+
 	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v, sequential: %v)", *tasks, strings.Join(targets, ", "), *label, *burst, *sequential)
 
 	records := make([]record, *tasks)
@@ -438,13 +496,13 @@ func main() {
 		obs.track(task.TaskID)
 
 		wg.Add(1)
-		go func(i int, task protocol.TaskCFP, target string) {
+		go func(i int, task protocol.TaskCFP) {
 			defer wg.Done()
-			records[i] = submit(httpClient, target, task, *label)
-			r := records[i]
+			r, target := submitToAny(httpClient, targets, i, task, *label)
+			records[i] = r
 			log.Printf("[DONE] %s | %s | %s | HTTP %d | %s | %dms %s",
 				task.TaskID, target, task.Image, r.httpStatus, r.result.Status, r.doneAt.Sub(r.submittedAt).Milliseconds(), r.err)
-		}(i, task, targets[i%len(targets)])
+		}(i, task)
 
 		switch {
 		case *sequential:
@@ -456,6 +514,8 @@ func main() {
 	wg.Wait()
 	time.Sleep(*linger)
 	mqttClient.Disconnect(250)
+	countClient.Disconnect(250)
+	taskMessages := messages.Load() - messagesBefore
 
 	obs.mu.Lock()
 	for i := range records {
@@ -467,13 +527,15 @@ func main() {
 		log.Fatalf("[FATAL] Failed to write %s: %v", *out, err)
 	}
 	log.Printf("[INFO] Results appended to %s", *out)
-	log.Print(summary(*label, records))
+	log.Print(summary(*label, records, taskMessages))
 }
 
-// summary is one line per run: how many tasks succeeded, response times and double executions.
-func summary(label string, records []record) string {
+// summary is one line per run: how many tasks succeeded, response times, double executions,
+// MQTT messages per task and how many tasks each cluster ran.
+func summary(label string, records []record, messages int64) string {
 	var totals, acks []int64
 	ok, doubled := 0, 0
+	perCluster := make(map[string]int)
 	for _, r := range records {
 		if r.httpStatus == http.StatusOK && r.result.Status == protocol.TaskStatusSucceeded {
 			ok++
@@ -481,13 +543,23 @@ func summary(label string, records []record) string {
 			if !r.trace.ackAt.IsZero() {
 				acks = append(acks, r.trace.ackAt.Sub(r.submittedAt).Milliseconds())
 			}
+			perCluster[r.result.ClusterID]++
 		}
 		if len(r.trace.executors) > 1 {
 			doubled++
 		}
 	}
-	return fmt.Sprintf("[SUMMARY] label=%s succeeded=%d/%d total_ms_median=%d total_ms_p95=%d ack_ms_median=%d double_executions=%d",
-		label, ok, len(records), percentile(totals, 50), percentile(totals, 95), percentile(acks, 50), doubled)
+	var clusters []string
+	for id, n := range perCluster {
+		clusters = append(clusters, fmt.Sprintf("%s:%d", id, n))
+	}
+	sort.Strings(clusters)
+	perTask := 0.0
+	if len(records) > 0 {
+		perTask = float64(messages) / float64(len(records))
+	}
+	return fmt.Sprintf("[SUMMARY] label=%s succeeded=%d/%d total_ms_median=%d total_ms_p95=%d ack_ms_median=%d double_executions=%d mqtt_msgs_per_task=%.1f clusters=%s",
+		label, ok, len(records), percentile(totals, 50), percentile(totals, 95), percentile(acks, 50), doubled, perTask, strings.Join(clusters, ","))
 }
 
 func percentile(values []int64, p int) int64 {

@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,7 +139,7 @@ func TestDoubleExecutionIsCounted(t *testing.T) {
 	if got := column(rec, "executions"); got != "2" {
 		t.Errorf("executions = %q, want 2", got)
 	}
-	if s := summary("x", []record{rec}); !strings.Contains(s, "double_executions=1") {
+	if s := summary("x", []record{rec}, 0); !strings.Contains(s, "double_executions=1") {
 		t.Errorf("summary does not report the double execution: %s", s)
 	}
 }
@@ -181,5 +184,36 @@ func TestAppendRefusesOldHeader(t *testing.T) {
 	}
 	if err := writeCSV(fresh, nil); err != nil {
 		t.Fatalf("appending to a file with the current header failed: %v", err)
+	}
+}
+
+func TestSummaryCountsMessagesAndClusters(t *testing.T) {
+	ok := func(cluster string) record {
+		return record{httpStatus: 200, result: protocol.TaskResult{ClusterID: cluster, Status: protocol.TaskStatusSucceeded}}
+	}
+	records := []record{ok("rpi-2"), ok("rpi-1"), ok("rpi-2"), {err: "connection reset"}}
+	s := summary("x", records, 30)
+	for _, want := range []string{"succeeded=3/4", "mqtt_msgs_per_task=7.5", "clusters=rpi-1:1,rpi-2:2"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("summary has no %q: %s", want, s)
+		}
+	}
+}
+
+func TestTaskGoesToNextAgentWhenOneIsDown(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(protocol.TaskResult{TaskID: "t1", ClusterID: "rpi-1", Status: protocol.TaskStatusSucceeded})
+	}))
+	defer up.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := "http://" + l.Addr().String()
+	l.Close()
+
+	rec, target := submitToAny(http.DefaultClient, []string{down, up.URL}, 0, protocol.TaskCFP{TaskID: "t1"}, "x")
+	if target != up.URL || rec.httpStatus != 200 || rec.result.ClusterID != "rpi-1" {
+		t.Errorf("task not sent to the working agent: target %s, HTTP %d, %s", target, rec.httpStatus, rec.err)
 	}
 }
