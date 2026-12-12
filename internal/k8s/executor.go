@@ -43,6 +43,20 @@ func ExecuteFunctionPod(ctx context.Context, clientset *kubernetes.Clientset, na
 	return waitForPodCompletion(ctx, clientset, namespace, podName, startTime)
 }
 
+// RunTask executes a function Pod with timeout and returns a populated [protocol.TaskResult].
+func RunTask(ctx context.Context, clientset *kubernetes.Clientset, namespace, clusterID string, timeout time.Duration, task model.TaskCFP) protocol.TaskResult {
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	status, duration := ExecuteFunctionPod(execCtx, clientset, namespace, task)
+	return protocol.TaskResult{
+		TaskID:     task.TaskID,
+		ClusterID:  clusterID,
+		Status:     status,
+		DurationMs: duration,
+	}
+}
+
 // buildFunctionPod builds [corev1.Pod] based on [model.TaskCFP].
 func buildFunctionPod(podName, namespace string, task model.TaskCFP) *corev1.Pod {
 	requests := corev1.ResourceList{}

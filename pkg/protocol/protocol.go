@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,10 +51,19 @@ const (
 	DefaultQueueTimeout       = 15 * time.Second
 	DefaultQueueRetryInterval = 2 * time.Second
 
+	// Default HTTP submit endpoint and task request fallbacks
+	EndpointSubmit   = "/submit"
+	DefaultTaskImage = "busybox:latest"
+
 	// Default task requirements used by the dispatcher when the request leaves them empty
 	DefaultTaskMinCPUMilli = int64(200)
 	DefaultTaskMinMemMiB   = int64(128)
 )
+
+// DefaultTaskCommand returns a copy of the default command executed when TaskCFP.Command is empty.
+func DefaultTaskCommand() []string {
+	return []string{"sh", "-c", "echo 'Running serverless task...'; sleep 2; echo 'Task done'"}
+}
 
 // TopicExecute returns the MQTT topic used to dispatch a task to a specific cluster.
 func TopicExecute(clusterID string) string {
@@ -68,6 +78,27 @@ type TaskCFP struct {
 	Command         []string `json:"command"`
 	MinCPUMilli     int64    `json:"min_cpu_milli"`
 	MinMemMiB       int64    `json:"min_mem_mib"`
+}
+
+var taskIDSeq atomic.Uint64
+
+// ApplyDefaults populates empty or zero TaskCFP fields with platform defaults.
+func (t *TaskCFP) ApplyDefaults() {
+	if t.TaskID == "" {
+		t.TaskID = fmt.Sprintf("job-%d-%d", time.Now().UnixMilli(), taskIDSeq.Add(1))
+	}
+	if t.Image == "" {
+		t.Image = DefaultTaskImage
+	}
+	if len(t.Command) == 0 {
+		t.Command = DefaultTaskCommand()
+	}
+	if t.MinCPUMilli == 0 {
+		t.MinCPUMilli = DefaultTaskMinCPUMilli
+	}
+	if t.MinMemMiB == 0 {
+		t.MinMemMiB = DefaultTaskMinMemMiB
+	}
 }
 
 // BidPayload represents an auction offer submitted by a cluster.

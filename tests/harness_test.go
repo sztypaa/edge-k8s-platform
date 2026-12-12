@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/pkg/envutil"
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
@@ -75,9 +75,9 @@ type TestHarness struct {
 	results map[string]chan TaskResult
 }
 
-// getEnv returns value of environmental variable specified by key. If lookup fails fallback is returned. 
+// getEnv returns value of environmental variable specified by key. If lookup fails fallback is returned.
 func getEnv(key, fallback string) string {
-	if val, ok := os.LookupEnv(key); ok && val != "" {
+	if val := envutil.GetEnv(key, ""); val != "" {
 		return val
 	}
 	return fallback

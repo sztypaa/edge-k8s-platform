@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"k8s-mqtt-agent/internal/model"
 
@@ -27,27 +28,44 @@ type NodeMetricsList struct {
 	} `json:"items"`
 }
 
-// GetClusterResources calculates available [model.ClusterResources] based on clientset, reservations and targetImage
-func GetClusterResources(ctx context.Context, clientset *kubernetes.Clientset, reservations *model.ReservationTracker, targetImage string) (model.ClusterResources, error) {
+// NodeResourceSnapshot stores a single Kubernetes nodes + metrics-server fetch.
+type NodeResourceSnapshot struct {
+	Nodes     []corev1.Node
+	UsageMap  map[string]corev1.ResourceList
+	FetchedAt time.Time
+}
+
+// FetchNodeResourceSnapshot fetches node list and node resource usage from Kubernetes API once.
+func FetchNodeResourceSnapshot(ctx context.Context, clientset *kubernetes.Clientset) (NodeResourceSnapshot, error) {
 	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return model.ClusterResources{}, err
+		return NodeResourceSnapshot{}, err
 	}
 
 	usageMap, err := fetchNodeUsageMap(ctx, clientset)
 	if err != nil {
-		return model.ClusterResources{}, err
+		return NodeResourceSnapshot{}, err
 	}
 
-	var totalAvailCPU, totalAvailMem, totalCPU, totalMem int64
-	imageCached := false
+	return NodeResourceSnapshot{
+		Nodes:     nodes.Items,
+		UsageMap:  usageMap,
+		FetchedAt: time.Now(),
+	}, nil
+}
 
-	for _, node := range nodes.Items {
+// BuildClusterResources computes available [model.ClusterResources] from a snapshot,
+// subtracting active local reservations and applying localCached override.
+func BuildClusterResources(snap NodeResourceSnapshot, reservations *model.ReservationTracker, targetImage string, localCached bool) model.ClusterResources {
+	var totalAvailCPU, totalAvailMem, totalCPU, totalMem int64
+	imageCached := localCached
+
+	for _, node := range snap.Nodes {
 		allocCPU := node.Status.Allocatable.Cpu().MilliValue()
 		allocMem := node.Status.Allocatable.Memory().Value()
 
 		var usedCPU, usedMem int64
-		if usage, ok := usageMap[node.Name]; ok {
+		if usage, ok := snap.UsageMap[node.Name]; ok {
 			usedCPU = usage.Cpu().MilliValue()
 			usedMem = usage.Memory().Value()
 		}
@@ -57,19 +75,32 @@ func GetClusterResources(ctx context.Context, clientset *kubernetes.Clientset, r
 		totalCPU += allocCPU
 		totalMem += allocMem / bytesPerMiB
 
-		if IsImageCachedOnNode(node, targetImage) {
+		if !imageCached && IsImageCachedOnNode(node, targetImage) {
 			imageCached = true
 		}
 	}
 
-	reservedCPU, reservedMem := reservations.ReservedTotals()
+	var reservedCPU, reservedMem int64
+	if reservations != nil {
+		reservedCPU, reservedMem = reservations.ReservedTotals()
+	}
+
 	return model.ClusterResources{
 		AvailCPUMilli: max(int64(0), totalAvailCPU-reservedCPU),
 		AvailMemMiB:   max(int64(0), totalAvailMem-reservedMem),
 		TotalCPUMilli: totalCPU,
 		TotalMemMiB:   totalMem,
 		ImageCached:   imageCached,
-	}, nil
+	}
+}
+
+// GetClusterResources calculates available [model.ClusterResources] based on clientset, reservations and targetImage
+func GetClusterResources(ctx context.Context, clientset *kubernetes.Clientset, reservations *model.ReservationTracker, targetImage string) (model.ClusterResources, error) {
+	snap, err := FetchNodeResourceSnapshot(ctx, clientset)
+	if err != nil {
+		return model.ClusterResources{}, err
+	}
+	return BuildClusterResources(snap, reservations, targetImage, false), nil
 }
 
 // fetchNodeUsageMap fetches map of resource usages on node
@@ -91,7 +122,7 @@ func fetchNodeUsageMap(ctx context.Context, clientset *kubernetes.Clientset) (ma
 	return usageMap, nil
 }
 
-// IsImageCachedOnNode checks whether specified image is already cached on node 
+// IsImageCachedOnNode checks whether specified image is already cached on node
 func IsImageCachedOnNode(node corev1.Node, targetImage string) bool {
 	target := normalizeImage(targetImage)
 	for _, img := range node.Status.Images {

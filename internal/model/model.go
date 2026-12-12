@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"sync"
 
 	"k8s-mqtt-agent/pkg/protocol"
@@ -80,11 +81,29 @@ func (r *ReservationTracker) Reserve(task protocol.TaskCFP) {
 	r.tasks[task.TaskID] = task
 }
 
+// ReserveIfFits checks whether res can fit task and reserves it atomically within ReservationTracker.
+func (r *ReservationTracker) ReserveIfFits(res ClusterResources, task protocol.TaskCFP) (bool, string) {
+	if !res.CanFit(task) {
+		return false, fmt.Sprintf("insufficient resources (avail CPU: %dm, Mem: %dMiB, required CPU: %dm, Mem: %dMiB)",
+			res.AvailCPUMilli, res.AvailMemMiB, task.MinCPUMilli, task.MinMemMiB)
+	}
+	r.Reserve(task)
+	return true, ""
+}
+
 // Release removes task specified by taskID from [ReservationTracker]
 func (r *ReservationTracker) Release(taskID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.tasks, taskID)
+}
+
+// Has reports whether taskID currently holds an active reservation.
+func (r *ReservationTracker) Has(taskID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.tasks[taskID]
+	return ok
 }
 
 // ReserveTotals returns total CPU millis and memory reserved by [ReservationTracker]

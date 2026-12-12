@@ -34,6 +34,7 @@ type trace struct {
 	resignations int
 	ackCluster   string
 	ackAt        time.Time
+	bestClaim    *protocol.BidRecord
 }
 
 type observer struct {
@@ -96,6 +97,61 @@ func (o *observer) onAck(_ mqtt.Client, msg mqtt.Message) {
 	}
 }
 
+func (o *observer) onBoardEvent(_ mqtt.Client, msg mqtt.Message) {
+	var ev protocol.BoardEvent
+	if json.Unmarshal(msg.Payload(), &ev) != nil {
+		return
+	}
+	now := time.Now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	for tid, upd := range ev.UpdatedBids {
+		if t := o.get(tid); t != nil {
+			if upd.Withdraw {
+				t.resignations++
+			} else {
+				bid := protocol.BidPayload{
+					TaskID:      tid,
+					ClusterID:   ev.SenderClusterID,
+					ImageCached: upd.ImageCached,
+					Score:       upd.Score,
+				}
+				updated := false
+				for i := range t.bids {
+					if t.bids[i].ClusterID == ev.SenderClusterID {
+						t.bids[i] = bid
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					t.bids = append(t.bids, bid)
+				}
+			}
+		}
+	}
+
+	if ev.Type == protocol.EventTaskTaken {
+		if t := o.get(ev.TaskID); t != nil {
+			t.dispatches = append(t.dispatches, ev.SenderClusterID)
+			cand := protocol.BidRecord{
+				ClusterID:   ev.SenderClusterID,
+				Attempt:     ev.Attempt,
+				Score:       ev.ClaimScore,
+				ImageCached: ev.ClaimImageCached,
+			}
+			if t.bestClaim == nil || ev.Attempt > t.bestClaim.Attempt ||
+				(ev.Attempt == t.bestClaim.Attempt && protocol.IsBetterBid(cand, *t.bestClaim)) {
+				c := cand
+				t.bestClaim = &c
+				t.ackCluster = ev.SenderClusterID
+				t.ackAt = now
+			}
+		}
+	}
+}
+
 type record struct {
 	label       string
 	task        protocol.TaskCFP
@@ -120,9 +176,14 @@ func (r record) row() []string {
 		ackAt = r.trace.ackAt.Format(time.RFC3339Nano)
 	}
 
+	cluster := r.trace.ackCluster
+	if cluster == "" {
+		cluster = r.result.ClusterID
+	}
+
 	cached := false
 	for _, bid := range r.trace.bids {
-		if bid.ClusterID == r.trace.ackCluster {
+		if bid.ClusterID == cluster {
 			cached = bid.ImageCached
 		}
 	}
@@ -137,7 +198,7 @@ func (r record) row() []string {
 		strconv.FormatInt(r.result.DurationMs, 10),
 		strconv.Itoa(r.httpStatus),
 		r.result.Status,
-		r.trace.ackCluster,
+		cluster,
 		strconv.FormatBool(cached),
 		strconv.Itoa(len(r.trace.bids)),
 		strconv.Itoa(len(r.trace.dispatches)),
@@ -212,6 +273,7 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 		protocol.TopicBids:         obs.onBid,
 		protocol.TopicAck:          obs.onAck,
 		protocol.TopicExecute("+"): obs.onExecute,
+		protocol.TopicBoardEvents:  obs.onBoardEvent,
 	}
 	for topic, handler := range subscriptions {
 		if token := client.Subscribe(topic, protocol.MQTTQoS, handler); token.Wait() && token.Error() != nil {
