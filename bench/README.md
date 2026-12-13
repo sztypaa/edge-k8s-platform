@@ -124,6 +124,10 @@ W każdym z `REPEAT` (3) przebiegów loadgen najpierw przez `IDLE` (60 s) liczy 
 
 Szczegóły każdego zadania są w `b4.csv`, osobno dla każdego etapu.
 
+Przy porównaniu warto pamiętać o dwóch rzeczach:
+- agent rozproszony kopiuje każdy wynik także na stary temat `clusterless/results`, co daje jedną wiadomość więcej na zadanie,
+- czasy zależą głównie od okien licytacji: dispatcher zbiera oferty przez 1 s, a DRAB przez 250 ms plus 100 ms na zgłoszenia przejęcia.
+
 ## B5 – warunki sieci między klastrami
 
 Działa w obu trybach, ale jest pomyślany dla agentów rozproszonych:

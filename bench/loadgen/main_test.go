@@ -217,3 +217,32 @@ func TestTaskGoesToNextAgentWhenOneIsDown(t *testing.T) {
 		t.Errorf("task not sent to the working agent: target %s, HTTP %d, %s", target, rec.httpStatus, rec.err)
 	}
 }
+
+func TestResignationsWithDoubleExecutionAndBrokenResponse(t *testing.T) {
+	board := func(obs *observer, ev protocol.BoardEvent) {
+		obs.onBoardEvent(nil, msg(t, protocol.TopicBoardEvents, ev))
+	}
+
+	// both clusters claimed and both ran the task: no resignation
+	obs := &observer{traces: make(map[string]*trace)}
+	obs.track("t1")
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskTaken, SenderClusterID: "rpi-1", TaskID: "t1", Attempt: 1, ClaimScore: 600})
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskTaken, SenderClusterID: "rpi-2", TaskID: "t1", Attempt: 1, ClaimScore: 900})
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskCompleted, SenderClusterID: "rpi-1", TaskID: "t1", EventID: "e1"})
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskCompleted, SenderClusterID: "rpi-2", TaskID: "t1", EventID: "e2"})
+	rec := record{task: protocol.TaskCFP{TaskID: "t1"}, submittedAt: time.Now(), doneAt: time.Now(), httpStatus: 200,
+		result: protocol.TaskResult{TaskID: "t1", ClusterID: "rpi-2", Status: protocol.TaskStatusSucceeded}, trace: *obs.traces["t1"]}
+	if got := column(rec, "resignations"); got != "0" {
+		t.Errorf("double execution: resignations = %q, want 0", got)
+	}
+
+	// the client lost the connection, but the task ran on the other cluster: no resignation
+	obs = &observer{traces: make(map[string]*trace)}
+	obs.track("t2")
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskTaken, SenderClusterID: "rpi-1", TaskID: "t2", Attempt: 1, ClaimScore: 600})
+	board(obs, protocol.BoardEvent{Type: protocol.EventTaskCompleted, SenderClusterID: "rpi-1", TaskID: "t2", EventID: "e3"})
+	rec = record{task: protocol.TaskCFP{TaskID: "t2"}, submittedAt: time.Now(), doneAt: time.Now(), err: "EOF", trace: *obs.traces["t2"]}
+	if got := column(rec, "resignations"); got != "0" {
+		t.Errorf("broken response: resignations = %q, want 0", got)
+	}
+}

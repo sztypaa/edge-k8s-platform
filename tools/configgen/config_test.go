@@ -267,7 +267,7 @@ clusters:
 		"MODE":       "distributed",
 		"WORKERS":    "pi@192.168.1.100 admin@192.168.1.110",
 		"DISPATCHER": "http://192.168.1.100:9090,http://192.168.1.110:9090",
-		"BROKER":     "tcp://192.168.1.120:1883",
+		"BROKER":     "tcp://clusterless_admin:zaq1%40WSX@192.168.1.120:1883",
 	}
 	for k, v := range want {
 		if env[k] != v {

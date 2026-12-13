@@ -72,7 +72,7 @@ deploy/generated/
 ├── resolved.yaml                  # pełna konfiguracja, wszystkie wartości wpisane
 ├── build.sh                       # buduje programy i kopiuje je do folderów maszyn
 ├── deploy.sh                      # wgrywa agentów na Raspberry Pi i restartuje usługę
-├── bench.env                      # MODE, WORKERS, DISPATCHER, BROKER dla bench/
+├── bench.env                      # MODE, WORKERS, DISPATCHER, BROKER (z hasłem MQTT) dla bench/
 ├── rpi-1/
 │   ├── agent.env                  # zmienne środowiskowe agenta
 │   ├── k8s-mqtt-agent.service     # usługa systemd (czyta agent.env)

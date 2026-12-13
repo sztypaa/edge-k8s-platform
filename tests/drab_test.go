@@ -209,6 +209,9 @@ func TestDRABBurstRunsEveryTaskExactlyOnce(t *testing.T) {
 		}
 	}
 	t.Logf("tasks per cluster: %v", perCluster)
+	if len(perCluster) == 0 {
+		t.Error("no task finished with HTTP 200")
+	}
 }
 
 func envInt(t *testing.T, key string, fallback int) int {

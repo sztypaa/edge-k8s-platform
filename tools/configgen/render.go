@@ -85,7 +85,7 @@ func BenchEnv(c Config) []envVar {
 	env := []envVar{
 		{"MODE", c.CommonMode()},
 		{"WORKERS", strings.Join(workers, " ")},
-		{"BROKER", brokerURL(c.Broker, false)},
+		{"BROKER", brokerURL(c.Broker, true)},
 	}
 	if c.CommonMode() == ModeDistributed {
 		return append(env, envVar{"DISPATCHER", strings.Join(agents, ",")})

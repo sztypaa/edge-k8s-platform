@@ -42,8 +42,8 @@ fi
 
 # The cut is undone on the Raspberry Pi itself, because during the cut ssh cannot reach it.
 cut_network() {
-  on_fault_worker "nohup sh -c \"tc qdisc replace dev ${IFACE} root netem loss 100%; sleep ${CUT_TIME}; tc qdisc del dev ${IFACE} root\" >/dev/null 2>&1 </dev/null &"
-  sleep $((CUT_TIME + 5))
+  on_fault_worker "nohup sh -c \"sleep 1; tc qdisc replace dev ${IFACE} root netem loss 100%; sleep ${CUT_TIME}; tc qdisc del dev ${IFACE} root\" >/dev/null 2>&1 </dev/null &"
+  sleep $((CUT_TIME + 6))
 }
 
 restart_agent() {

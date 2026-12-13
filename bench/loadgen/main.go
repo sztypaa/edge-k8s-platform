@@ -219,10 +219,11 @@ func (r record) row() []string {
 	// with the execution: a lost collision or a claim of an earlier attempt.
 	resignations := r.trace.resignations
 	if r.trace.claims > 0 {
-		resignations = r.trace.claims
-		if r.result.Status != "" {
-			resignations--
+		executed := len(r.trace.executors)
+		if executed == 0 && r.result.Status != "" {
+			executed = 1
 		}
+		resignations = max(r.trace.claims-executed, 0)
 	}
 
 	cached := false
@@ -460,7 +461,11 @@ func main() {
 	imageList := strings.Split(*images, ",")
 	weights := zipfWeights(len(imageList), *alpha)
 	rng := rand.New(rand.NewSource(*seed))
-	httpClient := &http.Client{Timeout: 10 * time.Minute}
+	// a short dial timeout, so a task goes to the next agent instead of waiting for an unreachable one
+	httpClient := &http.Client{
+		Timeout:   10 * time.Minute,
+		Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext},
+	}
 	cmd := strings.Fields(*command)
 	runID := time.Now().Unix()
 
