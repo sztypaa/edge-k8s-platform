@@ -20,7 +20,7 @@ func TestAuctionScenarios(t *testing.T) {
 			Expectations: []Expectation{
 				ExpectAuctionSuccess(),
 				ExpectPodStatus(protocol.TaskStatusSucceeded),
-				ExpectBidScoresMatchFormula(CurrentDefaultScoreFormula),
+				ExpectValidBidScores(),
 				ExpectHighestBidderWins(),
 			},
 		},
@@ -36,7 +36,7 @@ func TestAuctionScenarios(t *testing.T) {
 				ExpectAuctionSuccess(),
 				ExpectPodStatus(protocol.TaskStatusSucceeded),
 				ExpectBidsMeetMinimumResources(),
-				ExpectBidScoresMatchFormula(CurrentDefaultScoreFormula),
+				ExpectValidBidScores(),
 				ExpectHighestBidderWins(),
 			},
 		},
@@ -183,7 +183,7 @@ func TestImageCacheBonus(t *testing.T) {
 		Expectations: []Expectation{
 			ExpectAuctionSuccess(),
 			ExpectPodStatus(protocol.TaskStatusSucceeded),
-			ExpectBidScoresMatchFormula(CurrentDefaultScoreFormula),
+			ExpectValidBidScores(),
 			ExpectHighestBidderWins(),
 			func(t *testing.T, trace *AuctionTrace) {
 				if len(trace.Bids) == 0 {
@@ -250,7 +250,7 @@ func TestConcurrentLoadAndReservation(t *testing.T) {
 		ExpectAuctionSuccess()(t, tr)
 		ExpectPodStatus(protocol.TaskStatusSucceeded)(t, tr)
 		ExpectBidsMeetMinimumResources()(t, tr)
-		ExpectBidScoresMatchFormula(CurrentDefaultScoreFormula)(t, tr)
+		ExpectValidBidScores()(t, tr)
 		ExpectHighestBidderWins()(t, tr)
 
 		clusterWins[tr.Result.ClusterID]++
@@ -307,7 +307,7 @@ func TestMQTTSubmission(t *testing.T) {
 	ExpectAuctionSuccess()(t, trace)
 	ExpectPodStatus(protocol.TaskStatusSucceeded)(t, trace)
 	ExpectBidsMeetMinimumResources()(t, trace)
-	ExpectBidScoresMatchFormula(CurrentDefaultScoreFormula)(t, trace)
+	ExpectValidBidScores()(t, trace)
 	ExpectHighestBidderWins()(t, trace)
 
 	t.Logf("MQTT task succeeded on cluster %s in %dms (RTT=%v)",

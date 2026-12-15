@@ -255,6 +255,7 @@ func testConfig(clusterID string) Config {
 	return Config{
 		Config: config.Config{
 			ClusterID: clusterID,
+			Scoring:   config.DefaultScoringConfig(),
 		},
 		AllowLocalExecution: true,
 		BiddingWindow:       40 * time.Millisecond,

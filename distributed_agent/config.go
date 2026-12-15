@@ -99,5 +99,6 @@ func (c Config) withDefaults() Config {
 	if c.LocalImageCacheTTL <= 0 {
 		c.LocalImageCacheTTL = protocol.DefaultLocalImageCacheTTL
 	}
+	c.Scoring = c.Scoring.WithDefaults()
 	return c
 }

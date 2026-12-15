@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
@@ -23,6 +24,8 @@ type BoardEngine struct {
 	resources    ResourceProvider
 	executor     PodExecutor
 	reservations *model.ReservationTracker
+	history      *model.ExecutionTracker
+	objective    objective.Func
 
 	seqNo    uint64
 	knownSeq map[string]uint64
@@ -52,14 +55,17 @@ type BoardEngine struct {
 }
 
 // NewBoardEngine constructs a BoardEngine actor with isolated inbox and outbox channels.
-func NewBoardEngine(cfg Config, resources ResourceProvider, executor PodExecutor) *BoardEngine {
+func NewBoardEngine(cfg Config, resources ResourceProvider, executor PodExecutor, opts ...Option) *BoardEngine {
 	cfg = cfg.withDefaults()
-	return &BoardEngine{
+	scoring := cfg.Scoring
+	eng := &BoardEngine{
 		cfg:          cfg,
 		clusterID:    cfg.ClusterID,
 		resources:    resources,
 		executor:     executor,
 		reservations: model.NewReservationTracker(),
+		history:      model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta),
+		objective:    objective.Resolve(scoring.Objective, scoring.Params()),
 		seqNo:        uint64(time.Now().UnixNano()),
 		knownSeq:     make(map[string]uint64),
 		tasks:        make(map[string]*TaskEntry),
@@ -70,6 +76,18 @@ func NewBoardEngine(cfg Config, resources ResourceProvider, executor PodExecutor
 		done:         make(chan struct{}),
 		waiters:      make(map[string]chan httpWaiter),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(eng)
+		}
+	}
+	return eng
+}
+
+func (b *BoardEngine) scoreTask(res model.ClusterResources, task protocol.TaskCFP) int64 {
+	res.SuccessRate = b.history.SuccessRate()
+	res.LinkQuality = b.cfg.LinkQuality
+	return b.objective(res, task)
 }
 
 // Outbox returns the read-only channel of outbound board events for publisherLoop.
@@ -258,10 +276,39 @@ func (b *BoardEngine) handleExternalSubmitCmd(cmd externalSubmitCmd, now time.Ti
 func (b *BoardEngine) handleDisconnected(_ time.Time) {
 	b.mqttConnected = false
 	b.needsReset = true
-	if b.activeClaimTaskID != "" {
-		b.abortActiveClaim(b.activeClaimTaskID)
+
+	penalized := make(map[string]bool)
+	if tid := b.activeClaimTaskID; tid != "" {
+		if _, running := b.runningPods[tid]; !running {
+			entry := b.tasks[tid]
+			if entry == nil || entry.State != protocol.TaskStateClaiming || entry.BestClaim.ClusterID == "" || entry.BestClaim.ClusterID == b.clusterID {
+				b.history.Record(false)
+				penalized[tid] = true
+			}
+		}
+		b.abortActiveClaim(tid)
 	}
+	for tid, entry := range b.tasks {
+		if penalized[tid] {
+			continue
+		}
+		if _, running := b.runningPods[tid]; running {
+			continue
+		}
+		if (entry.State == protocol.TaskStateOpen && isBestBidder(entry.Bids, b.clusterID)) ||
+			(entry.State == protocol.TaskStateClaiming && entry.BestClaim.ClusterID == b.clusterID) {
+			b.history.Record(false)
+			delete(entry.Bids, b.clusterID)
+			entry.BestClaim = protocol.BidRecord{}
+		}
+	}
+
 	b.failAllWaiters(ErrConnectionLost)
+}
+
+func isBestBidder(bids map[string]protocol.BidRecord, clusterID string) bool {
+	best, ok := bestBid(bids)
+	return ok && best.ClusterID == clusterID
 }
 
 func (b *BoardEngine) handleReset() {
@@ -417,7 +464,7 @@ func (b *BoardEngine) handleTaskSubmitEvent(ev protocol.BoardEvent, now time.Tim
 		return
 	}
 
-	score := res.CalculateScore(task)
+	score := b.scoreTask(res, task)
 	b.emitEvent(protocol.BoardEvent{
 		Type: protocol.EventBidUpdate,
 		UpdatedBids: map[string]protocol.BidUpdate{
@@ -539,6 +586,7 @@ func (b *BoardEngine) handlePodFinished(msg podFinishedMsg, now time.Time) {
 	if exists && msg.Result.Status == protocol.TaskStatusSucceeded && info.Image != "" && b.resources != nil {
 		b.resources.MarkImageCached(info.Image)
 	}
+	b.history.RecordResult(msg.Result)
 
 	resCopy := msg.Result
 	ev := protocol.BoardEvent{
@@ -683,6 +731,7 @@ func (b *BoardEngine) evaluateOpenTask(entry *TaskEntry, now time.Time) {
 		}
 	}
 	if !reserved {
+		b.history.Record(false)
 		delete(entry.Bids, b.clusterID)
 		entry.TopBidderID = ""
 		deltaBids := b.computeUpdatedBids(tid)
@@ -793,7 +842,7 @@ func (b *BoardEngine) reopenTaskForAttempt(entry *TaskEntry, newAttempt int, now
 		UpdatedBids: map[string]protocol.BidUpdate{
 			entry.Task.TaskID: {
 				Attempt:     newAttempt,
-				Score:       res.CalculateScore(entry.Task),
+				Score:       b.scoreTask(res, entry.Task),
 				ImageCached: res.ImageCached,
 				Withdraw:    false,
 			},
@@ -827,7 +876,7 @@ func (b *BoardEngine) computeUpdatedBids(excludeTaskID string) map[string]protoc
 		}
 		prevBid, hadBid := entry.Bids[b.clusterID]
 		if res.CanFit(entry.Task) {
-			score := res.CalculateScore(entry.Task)
+			score := b.scoreTask(res, entry.Task)
 			if !hadBid || prevBid.Score != score || prevBid.ImageCached != res.ImageCached {
 				if delta == nil {
 					delta = make(map[string]protocol.BidUpdate)

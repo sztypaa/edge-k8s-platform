@@ -23,8 +23,9 @@ edge-k8s-platform/
 │   ├── mqttutil/              # Wspólna konfiguracja połączeń i publikacji MQTT
 │   └── envutil/               # Wspólne wczytywanie zmiennych środowiskowych
 ├── internal/                  # Wspólne wewnętrzne komponenty obu agentów K8s (zależne od k8s.io)
-│   ├── config/                # Wspólna konfiguracja bazowa (CLUSTER_ID, KUBECONFIG, MQTT_BROKER)
-│   ├── model/                 # Modele wewnętrzne agenta (ClusterResources, Score, ReservationTracker)
+│   ├── config/                # Wspólna konfiguracja bazowa i parametry funkcji celu / okna Laplace'a
+│   ├── model/                 # Modele wewnętrzne agenta (ClusterResources, ReservationTracker, ExecutionTracker)
+│   ├── objective/             # Wymienne funkcje celu agenta (reliability, legacy + wstrzykiwanie własnych)
 │   └── k8s/                   # Integracja z Kubernetes API (client, metrics-server, cache, pod executor)
 ├── dispatcher/                # Niezależny moduł licytatora
 │   ├── go.mod                
@@ -50,27 +51,27 @@ edge-k8s-platform/
    - Strategia jest wybierana przy uruchomieniu aplikacji i pozostaje stała w czasie jej działania. Konfiguracja odbywa się przez flagę startową CLI `-strategy` (np. `go run ./dispatcher -strategy=reauction`) lub zmienną środowiskową `DISPATCHER_STRATEGY=fallback|reauction`.
 5. **Wynik zadania (`clusterless/results`)**: Po zakończeniu Poda agent zwalnia rezerwację i publikuje `TaskResult`.
 
-### Funkcja celu (`Score`)
+### Wymienne funkcje celu (`internal/objective`) i `Success Rate`
 
-Każda składowa jest ułamkiem od 0 do 1, więc wynik nie zależy od wielkości klastra:
+Funkcja celu jest wydzielona w pakiecie `internal/objective` (typ `objective.Func`). Każdy agent utrzymuje w pamięci okno przesuwne ostatnich $N$ zadań (`ExecutionTracker` w `internal/model/history.go`) i liczy niezawodność z wygładzaniem Laplace'a:
 
 ```text
-cpu    = (wolne CPU - CPU zadania) / CPU klastra          (obcięte do 0..1)
-mem    = (wolna pamięć - pamięć zadania) / pamięć klastra (obcięte do 0..1)
-cached = 1, jeśli obraz jest już na węźle, inaczej 0
-
-Score = 1000 * (0.4 * cpu + 0.2 * mem + 0.4 * cached)
+SuccessRate = (s + alpha) / (n + alpha + beta)
 ```
 
-Przykłady (zadanie 500m CPU, 256 MiB, klaster 4 CPU, 4 GiB):
+Domyślnie `alpha = 1`, `beta = 0`, więc nowy klaster (puste okno) startuje z maksymalnym `SuccessRate = 1`. Wartość spada dopiero po porażkach: do `1/2` po pierwszej, a do `1/(N+1)` przy pełnym oknie samych porażek. Klaster bez porażek zostaje na `1`.
 
-| Klaster | Score |
-| --- | --- |
-| pusty, bez obrazu | 537 |
-| w połowie zajęty, z obrazem | 637 |
-| prawie pełny, z obrazem | 412 |
+`SuccessRate` obniżają zarówno zadania niewykonane poprawnie (`Failed`, `Timeout`, `FailedToCreate`), jak i zadania nieprzyjęte pomimo złożenia najlepszej oferty (rezygnacja `RES` oraz rozłączenie z brokerem MQTT po wysłaniu najlepszej oferty).
 
-Obraz na węźle oznacza szybszy start (bez pobierania), dlatego ma dużą wagę, ale nie wygrywa z klastrem, który jest prawie pełny. Wagi są w `internal/model/model.go`. Oferta zawiera też `total_cpu_milli` i `total_mem_mib`, żeby dało się sprawdzić wynik.
+Wbudowane funkcje celu (przełączane w `deploy/config.yaml` przez `agent.scoring.objective` lub zmienną `OBJECTIVE_FUNCTION`):
+- **`reliability` (domyślna)**: znormalizowana kombinacja liniowa zasobów, obrazu, statycznej jakości połączenia z brokerem (`LinkQuality`: `0=wired`, `1=wifi`, `2=unstable`) i `SuccessRate`:
+  ```text
+  BaseNorm = (w_cpu * cpu + w_mem * mem + w_img * cached + w_link * linkFactor) / (w_cpu + w_mem + w_img + w_link)
+  Score    = Scale * ((1 - w_sr) * BaseNorm + w_sr * SuccessRate)
+  ```
+- **`legacy`**: pierwotny wzór oparty wyłącznie na zasobach i cache'u obrazu (`Scale * (w_cpu * cpu + w_mem * mem + w_img * cached)`).
+
+Własną funkcję celu można wstrzyknąć bezpośrednio w kodzie Go opcją konstruktora `WithObjective(fn)` (w `centralized_agent` i `distributed_agent`). Wszystkie wagi, rozmiar okna $N$ oraz stałe Laplace'a są konfigurowalne w `deploy/config.example.yaml` i `tools/configgen`.
 
 ## Wdrożenie fizyczne (ARM64)
 Repozytorium zawiera gotową paczkę `rpi-agent-deploy.tar.gz` (binarka + usługa systemd).

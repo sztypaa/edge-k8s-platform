@@ -40,9 +40,9 @@ clusters:
 ```
 
 Wartości są brane po kolei z:
-1. domyślnych z kodu (`pkg/protocol`, `internal/config`),
-2. sekcji globalnych (`mode`, `broker`, `dispatcher`, `agent`),
-3. sekcji danego klastra (`clusters[].mode`, `clusters[].agent`), więc jeden klaster może mieć np. `allow_local_execution: false`.
+1. domyślnych z kodu (`pkg/protocol`, `internal/config`, `internal/objective`, `internal/model`),
+2. sekcji globalnych (`mode`, `broker`, `dispatcher`, `agent`, w tym `agent.scoring` dla wyboru funkcji celu `reliability` / `legacy`, wag, rozmiaru okna `success_window_size` i stałych Laplace'a `laplace_alpha`, `laplace_beta`),
+3. sekcji danego klastra (`clusters[].mode`, `clusters[].agent`), więc jeden klaster może mieć np. `allow_local_execution: false` albo inną funkcję celu w `agent.scoring.objective`.
 
 Tryby:
 

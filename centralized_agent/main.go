@@ -15,6 +15,7 @@ func main() {
 		log.Fatalf("[FATAL] %v", err)
 	}
 
+	// Custom objective can be injected via New(cfg, clientset, WithObjective(myFn))
 	cpAgent := New(cfg, clientset)
 	cpAgent.Run(cfg.MQTTBroker)
 }

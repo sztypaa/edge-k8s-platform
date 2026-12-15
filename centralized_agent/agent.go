@@ -12,12 +12,25 @@ import (
 	"k8s-mqtt-agent/internal/config"
 	"k8s-mqtt-agent/internal/k8s"
 	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/mqttutil"
 	"k8s-mqtt-agent/pkg/protocol"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"k8s.io/client-go/kubernetes"
 )
+
+// Option customizes an [Agent] (e.g. injecting a custom objective function).
+type Option func(*Agent)
+
+// WithObjective overrides the configured objective function with fn.
+func WithObjective(fn objective.Func) Option {
+	return func(a *Agent) {
+		if fn != nil {
+			a.objective = fn
+		}
+	}
+}
 
 // Agent is responsible for monitoring resource usage on cluster, executing function pods
 // and communication with MQTT broker
@@ -27,13 +40,16 @@ type Agent struct {
 	metricsTimeout time.Duration             // specifies timeout for fetching resource metrics
 	clientset      *kubernetes.Clientset     // set of clients for Kubernetes group
 	reservations   *model.ReservationTracker // used for keeping track of resource reservation by tasks accepted by Agent
+	history        *model.ExecutionTracker   // sliding window of task outcomes for Laplace success rate
+	linkQuality    model.LinkQuality         // static quality of the link to the MQTT broker
+	objective      objective.Func            // pluggable auction scoring function
 	execMu         sync.Mutex                // execution mutex
 }
 
-// New creates agent based on [config.Config] and [kubernetes.Clientset].
+// New creates agent based on [config.Config], [kubernetes.Clientset] and optional [Option] overrides.
 // If cfg.MetricsTimeout is below or equal to 0 then [config.DefaultMetricsTimeout] is used.
 // If cfg.K8sNamespace is empty string then [config.DefaultK8sNamespace] is used.
-func New(cfg config.Config, clientset *kubernetes.Clientset) *Agent {
+func New(cfg config.Config, clientset *kubernetes.Clientset, opts ...Option) *Agent {
 	timeout := cfg.MetricsTimeout
 	if timeout <= 0 {
 		timeout = config.DefaultMetricsTimeout
@@ -42,17 +58,28 @@ func New(cfg config.Config, clientset *kubernetes.Clientset) *Agent {
 	if ns == "" {
 		ns = config.DefaultK8sNamespace
 	}
-	return &Agent{
+	scoring := cfg.Scoring.WithDefaults()
+	a := &Agent{
 		clusterID:      cfg.ClusterID,
 		namespace:      ns,
 		metricsTimeout: timeout,
 		clientset:      clientset,
 		reservations:   model.NewReservationTracker(),
+		history:        model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta),
+		linkQuality:    cfg.LinkQuality,
+		objective:      objective.Resolve(scoring.Objective, scoring.Params()),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(a)
+		}
+	}
+	return a
 }
 
 // Run starts [Agent] and connects it to MQTT broker.
 func (a *Agent) Run(broker string) {
+	log.Printf("[INIT] Agent %s link quality: %s (%d)", a.clusterID, a.linkQuality, a.linkQuality)
 	mqttClient := mqtt.NewClient(a.newMQTTClientOptions(broker))
 	_ = mqttutil.ConnectWithRetry(context.Background(), mqttClient, protocol.MQTTRetryInterval)
 	select {}
@@ -87,6 +114,8 @@ func (a *Agent) handleCFP(client mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
+	res.SuccessRate = a.history.SuccessRate()
+	res.LinkQuality = a.linkQuality
 	bid := protocol.BidPayload{
 		TaskID:        cfp.TaskID,
 		ClusterID:     a.clusterID,
@@ -95,15 +124,17 @@ func (a *Agent) handleCFP(client mqtt.Client, msg mqtt.Message) {
 		TotalCPUMilli: res.TotalCPUMilli,
 		TotalMemMiB:   res.TotalMemMiB,
 		ImageCached:   res.ImageCached,
-		Score:         res.CalculateScore(cfp),
+		SuccessRate:   res.SuccessRate,
+		LinkQuality:   uint8(res.LinkQuality),
+		Score:         a.objective(res, cfp),
 	}
 
 	if err := mqttutil.PublishJSON(client, protocol.TopicBids, protocol.MQTTQoS, bid); err != nil {
 		log.Printf("[ERROR] %v", err)
 		return
 	}
-	log.Printf("[BID SENT] Task: %s | AvailCPU: %d/%dm | AvailMem: %d/%dMiB | Cached: %v | Score: %d",
-		cfp.TaskID, res.AvailCPUMilli, res.TotalCPUMilli, res.AvailMemMiB, res.TotalMemMiB, res.ImageCached, bid.Score)
+	log.Printf("[BID SENT] Task: %s | AvailCPU: %d/%dm | AvailMem: %d/%dMiB | Cached: %v | SuccessRate: %.2f | Score: %d",
+		cfp.TaskID, res.AvailCPUMilli, res.TotalCPUMilli, res.AvailMemMiB, res.TotalMemMiB, res.ImageCached, bid.SuccessRate, bid.Score)
 }
 
 // handleExecute defines callback for topic specified in [Agent.execTopic]
@@ -118,6 +149,7 @@ func (a *Agent) handleExecute(client mqtt.Client, msg mqtt.Message) {
 
 	accepted, reason := a.tryAcceptAndReserve(task)
 	if !accepted {
+		a.history.Record(false)
 		ack := protocol.AckPayload{
 			TaskID:    task.TaskID,
 			ClusterID: a.clusterID,
@@ -137,7 +169,10 @@ func (a *Agent) handleExecute(client mqtt.Client, msg mqtt.Message) {
 		Status:    protocol.AckStatusAccepted,
 	}
 	if err := mqttutil.PublishJSON(client, protocol.TopicAck, protocol.MQTTQoS, ack); err != nil {
+		a.reservations.Release(task.TaskID)
+		a.history.Record(false)
 		log.Printf("[ERROR] %v", err)
+		return
 	}
 	log.Printf("[EXECUTING] Task %s accepted (ACK) by %s (reserved %dm CPU, %dMiB Mem). Spawning pod...",
 		task.TaskID, a.clusterID, task.MinCPUMilli, task.MinMemMiB)
@@ -168,6 +203,7 @@ func (a *Agent) runTask(client mqtt.Client, task protocol.TaskCFP) {
 	defer a.reservations.Release(task.TaskID)
 
 	res := k8s.RunTask(context.Background(), a.clientset, a.namespace, a.clusterID, protocol.DefaultExecutionTimeout, task)
+	a.history.RecordResult(res)
 
 	if err := mqttutil.PublishJSON(client, protocol.TopicResults, protocol.MQTTQoS, res); err != nil {
 		log.Printf("[ERROR] %v", err)
