@@ -64,7 +64,7 @@ func NewBoardEngine(cfg Config, resources ResourceProvider, executor PodExecutor
 		resources:    resources,
 		executor:     executor,
 		reservations: model.NewReservationTracker(),
-		history:      model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta),
+		history:      model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta, scoring.HistoryFile),
 		objective:    objective.Resolve(scoring.Objective, scoring.Params()),
 		seqNo:        uint64(time.Now().UnixNano()),
 		knownSeq:     make(map[string]uint64),
@@ -282,7 +282,7 @@ func (b *BoardEngine) handleDisconnected(_ time.Time) {
 		if _, running := b.runningPods[tid]; !running {
 			entry := b.tasks[tid]
 			if entry == nil || entry.State != protocol.TaskStateClaiming || entry.BestClaim.ClusterID == "" || entry.BestClaim.ClusterID == b.clusterID {
-				b.history.Record(false)
+				b.history.RecordTask(tid, false)
 				penalized[tid] = true
 			}
 		}
@@ -297,7 +297,7 @@ func (b *BoardEngine) handleDisconnected(_ time.Time) {
 		}
 		if (entry.State == protocol.TaskStateOpen && isBestBidder(entry.Bids, b.clusterID)) ||
 			(entry.State == protocol.TaskStateClaiming && entry.BestClaim.ClusterID == b.clusterID) {
-			b.history.Record(false)
+			b.history.RecordTask(tid, false)
 			delete(entry.Bids, b.clusterID)
 			entry.BestClaim = protocol.BidRecord{}
 		}
@@ -731,7 +731,6 @@ func (b *BoardEngine) evaluateOpenTask(entry *TaskEntry, now time.Time) {
 		}
 	}
 	if !reserved {
-		b.history.Record(false)
 		delete(entry.Bids, b.clusterID)
 		entry.TopBidderID = ""
 		deltaBids := b.computeUpdatedBids(tid)

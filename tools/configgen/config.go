@@ -134,6 +134,7 @@ type Scoring struct {
 	SuccessWindowSize  int     `json:"success_window_size"`
 	LaplaceAlpha       float64 `json:"laplace_alpha"`
 	LaplaceBeta        float64 `json:"laplace_beta"`
+	HistoryFile        string  `json:"history_file,omitempty"`
 }
 
 type Agent struct {
@@ -482,6 +483,12 @@ func validateScoring(errf, warnf func(string, ...any), name string, s Scoring) {
 	}
 	if objective.NormalizeName(s.Objective) == objective.NameReliability && s.WeightSuccessRate == 0 {
 		warnf("%s: agent.scoring.weight_success_rate is 0, reliability objective ignores success rate", name)
+	}
+	if s.HistoryFile != "" {
+		if !strings.HasPrefix(s.HistoryFile, "/") {
+			errf("%s: agent.scoring.history_file %q must be an absolute path", name, s.HistoryFile)
+		}
+		checkValue(errf, name+": agent.scoring.history_file", s.HistoryFile)
 	}
 }
 

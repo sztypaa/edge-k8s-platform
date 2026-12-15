@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -539,5 +540,52 @@ func TestDisconnectWithBestBidLowersSuccessRateAndCustomObjectiveInjectionWorks(
 	}
 	if customRes.ClusterID != "rpi-2" {
 		t.Fatalf("custom injected objective picked %s, want rpi-2", customRes.ClusterID)
+	}
+}
+
+func TestResourceContentionDoesNotLowerSuccessRateAndRestartRestoresHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Burst exceeding single-cluster capacity forces claim-time resource withdrawal, which must NOT penalize SuccessRate.
+	bus := newFakeBus()
+	l := newLedger(40 * time.Millisecond)
+	clusters := startClusters(ctx, bus, l, testConfig, 2000, "rpi-1", "rpi-2")
+	submitBurst(ctx, clusters, "race", 6, 1500)
+	for _, cl := range clusters {
+		if got := cl.eng.history.SuccessRate(); got != 1.0 {
+			t.Fatalf("%s penalized for resource contention: SuccessRate = %v, want 1.0", cl.id, got)
+		}
+	}
+
+	// 2. Restarted agent with HistoryFile resumes with degraded SuccessRate instead of default 1.0.
+	historyPath := filepath.Join(t.TempDir(), "rpi1_history.log")
+	c1 := testConfig("rpi-1")
+	c1.Scoring.HistoryFile = historyPath
+
+	firstCtx, stopFirst := context.WithCancel(ctx)
+	bus2 := newFakeBus()
+	failExec := newFakeExecutor("rpi-1", func(context.Context, protocol.TaskCFP) (string, int64) {
+		return protocol.TaskStatusFailed, 5
+	})
+	eng1 := NewBoardEngine(c1, newFakeResources(4000, 4096), failExec)
+	go eng1.Run(firstCtx)
+	bus2.attach(firstCtx, eng1)
+
+	for i := 0; i < 3; i++ {
+		_, _ = eng1.SubmitTask(ctx, protocol.TaskCFP{
+			TaskID: fmt.Sprintf("fail-%d", i), Image: "busybox:latest", Command: []string{"false"}, MinCPUMilli: 500, MinMemMiB: 128,
+		})
+	}
+	beforeRestart := eng1.history.SuccessRate()
+	if beforeRestart >= 1.0 {
+		t.Fatalf("expected degraded SuccessRate before restart, got %v", beforeRestart)
+	}
+	stopFirst()
+	<-eng1.Done()
+
+	restarted := NewBoardEngine(c1, newFakeResources(4000, 4096), newFakeExecutor("rpi-1", nil))
+	if got := restarted.history.SuccessRate(); got != beforeRestart {
+		t.Fatalf("restarted agent SuccessRate = %v, want restored %v", got, beforeRestart)
 	}
 }

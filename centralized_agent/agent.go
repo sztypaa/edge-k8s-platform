@@ -65,7 +65,7 @@ func New(cfg config.Config, clientset *kubernetes.Clientset, opts ...Option) *Ag
 		metricsTimeout: timeout,
 		clientset:      clientset,
 		reservations:   model.NewReservationTracker(),
-		history:        model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta),
+		history:        model.NewExecutionTracker(scoring.SuccessWindowSize, scoring.LaplaceAlpha, scoring.LaplaceBeta, scoring.HistoryFile),
 		linkQuality:    cfg.LinkQuality,
 		objective:      objective.Resolve(scoring.Objective, scoring.Params()),
 	}
@@ -149,7 +149,6 @@ func (a *Agent) handleExecute(client mqtt.Client, msg mqtt.Message) {
 
 	accepted, reason := a.tryAcceptAndReserve(task)
 	if !accepted {
-		a.history.Record(false)
 		ack := protocol.AckPayload{
 			TaskID:    task.TaskID,
 			ClusterID: a.clusterID,
@@ -170,7 +169,7 @@ func (a *Agent) handleExecute(client mqtt.Client, msg mqtt.Message) {
 	}
 	if err := mqttutil.PublishJSON(client, protocol.TopicAck, protocol.MQTTQoS, ack); err != nil {
 		a.reservations.Release(task.TaskID)
-		a.history.Record(false)
+		a.history.RecordTask(task.TaskID, false)
 		log.Printf("[ERROR] %v", err)
 		return
 	}

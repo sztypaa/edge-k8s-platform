@@ -89,7 +89,7 @@ SuccessRate = (s + alpha) / (n + alpha + beta)
 
 Domyślnie `alpha = 1`, `beta = 0`, więc nowy klaster (puste okno) startuje z maksymalnym `SuccessRate = 1`. Wartość spada dopiero po porażkach: do `1/2` po pierwszej, a do `1/(N+1)` przy pełnym oknie samych porażek. Klaster bez porażek zostaje na `1`.
 
-`SuccessRate` obniżają zarówno zadania niewykonane poprawnie (`Failed`, `Timeout`, `FailedToCreate`), jak i zadania nieprzyjęte pomimo złożenia najlepszej oferty (rezygnacja `RES` oraz rozłączenie z brokerem MQTT po wysłaniu najlepszej oferty).
+`SuccessRate` obniżają wyłącznie faktyczne awarie po stronie klastra lub łącza: zadania niewykonane poprawnie (`Failed`, `Timeout`, `FailedToCreate`) oraz rozłączenie z brokerem MQTT po wysłaniu najlepszej oferty (odmowa `RES` / wycofanie oferty przy równoległym wyścigu o zasoby nie obniża wyniku). Agent zapisuje też na dysku log ostatnich `N` zadań, czyli tyle, ile mieści okno (`success_window_size`). Dzięki temu po restarcie odtwarza dotychczasowy stan okna zamiast startować od wartości domyślnej. Plik to `SUCCESS_HISTORY_FILE`, domyślnie `task_history.log` obok binarki agenta, czyli `<install_dir>/task_history.log`. Każdy zapis jest atomowy: plik tymczasowy, `fsync`, `rename` i `fsync` katalogu, więc po awarii lub odcięciu zasilania plik zawiera poprzedni albo nowy stan, nigdy częściowy.
 
 Wzór końcowy (`w_sr = 0.25`, `Scale = 1000`):
 

@@ -122,13 +122,13 @@ func TestValidationErrors(t *testing.T) {
 broker: {host: 10.0.0.1}
 dispatcher: {strategy: roundrobin}
 clusters:
-  - {id: rpi-1, mode: distributed, link_quality: lte, agent: {scoring: {objective: bogus, success_window_size: 0, weight_success_rate: 1.5, link_factor_wifi: 1.2}, drab: {max_attempts: 0, board_tick: 0s}}}
+  - {id: rpi-1, mode: distributed, link_quality: lte, agent: {scoring: {objective: bogus, success_window_size: 0, weight_success_rate: 1.5, link_factor_wifi: 1.2, history_file: relative/history.log}, drab: {max_attempts: 0, board_tick: 0s}}}
   - {id: rpi-1, arch: x86, link_quality: 3}
   - {id: "rpi/3"}
 `)
 	errs, _ := cfg.Validate()
 	joined := strings.Join(errs, "\n")
-	for _, want := range []string{"dispatcher.strategy", "link_quality", "agent.scoring.objective", "success_window_size", "weight_success_rate", "link_factor_wifi", "max_attempts", "board_tick", "duplicate id", "arch \"x86\"", "id \"rpi/3\""} {
+	for _, want := range []string{"dispatcher.strategy", "link_quality", "agent.scoring.objective", "success_window_size", "weight_success_rate", "link_factor_wifi", "history_file", "max_attempts", "board_tick", "duplicate id", "arch \"x86\"", "id \"rpi/3\""} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing error about %q in:\n%s", want, joined)
 		}
@@ -171,6 +171,9 @@ clusters:
 	}
 	if central["LINK_QUALITY"] != "unstable" || central["SCORE_LINK_FACTOR_WIFI"] != "0.6" || central["SCORE_LINK_FACTOR_UNSTABLE"] != "0.1" {
 		t.Errorf("unexpected link quality env: %v", central)
+	}
+	if central["SUCCESS_HISTORY_FILE"] != "/home/pi/work/rpi-deploy/task_history.log" {
+		t.Errorf("SUCCESS_HISTORY_FILE = %q", central["SUCCESS_HISTORY_FILE"])
 	}
 	if _, ok := central["BIDDING_WINDOW"]; ok {
 		t.Error("centralized agent should not get DRAB variables")

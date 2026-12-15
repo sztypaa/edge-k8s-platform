@@ -5,12 +5,15 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
 	"sigs.k8s.io/yaml"
+
+	"k8s-mqtt-agent/internal/config"
 )
 
 type envVar struct {
@@ -29,6 +32,10 @@ func brokerURL(b Broker, withCredentials bool) string {
 func AgentEnv(c Config, cl Cluster) []envVar {
 	a := cl.Agent
 	s := a.Scoring
+	historyFile := s.HistoryFile
+	if historyFile == "" {
+		historyFile = path.Join(a.InstallDir, config.HistoryFileName)
+	}
 	env := []envVar{
 		{"CLUSTER_ID", cl.ID},
 		{"K8S_NAMESPACE", a.Namespace},
@@ -49,6 +56,7 @@ func AgentEnv(c Config, cl Cluster) []envVar {
 		{"SUCCESS_WINDOW_SIZE", strconv.Itoa(s.SuccessWindowSize)},
 		{"SUCCESS_LAPLACE_ALPHA", formatFloat(s.LaplaceAlpha)},
 		{"SUCCESS_LAPLACE_BETA", formatFloat(s.LaplaceBeta)},
+		{"SUCCESS_HISTORY_FILE", historyFile},
 	}
 	if cl.Mode != ModeDistributed {
 		return env

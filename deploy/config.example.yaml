@@ -41,6 +41,7 @@ agent:
     success_window_size: 20     # N - number of recent task outcomes kept in the window
     laplace_alpha: 1.0          # alpha in (s + alpha) / (n + alpha + beta)
     laplace_beta: 0.0           # beta in (s + alpha) / (n + alpha + beta); 0 = new cluster starts at SuccessRate 1
+    # history_file: /home/pi/work/rpi-deploy/task_history.log  # optional; defaults to <install_dir>/task_history.log (last success_window_size tasks)
   # Used only in distributed mode.
   drab:
     http_addr: ":8080"

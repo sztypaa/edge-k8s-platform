@@ -1,7 +1,11 @@
 package model
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -76,4 +80,69 @@ func TestExecutionTrackerDefaultsStartAtMaxAndDropOnFailure(t *testing.T) {
 		tr.Record(false)
 	}
 	check(1.0 / float64(DefaultSuccessWindowSize+1)) // full window of failures
+}
+
+func TestExecutionTrackerPersistsWindowAcrossRestart(t *testing.T) {
+	const window = 8
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "task_history.log")
+	tr := NewExecutionTracker(window, 1.0, 0.0, logFile)
+
+	// 5 warm-up successes, then a full window of 8 mixed outcomes (i = 0, 3, 6 fail -> 3 FAIL, 5 OK).
+	for i := 0; i < 5; i++ {
+		tr.RecordTask(fmt.Sprintf("warmup-%d", i), true)
+	}
+	for i := 0; i < window; i++ {
+		tr.RecordTask(fmt.Sprintf("job-%d", i), i%3 != 0)
+	}
+	before := tr.SuccessRate()
+	if want := (5.0 + 1.0) / (window + 1.0); math.Abs(before-want) > 1e-9 {
+		t.Fatalf("SuccessRate() = %v, want %v", before, want)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read history file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != window {
+		t.Fatalf("persisted line count = %d, want window size %d", len(lines), window)
+	}
+	if strings.Contains(string(raw), "warmup-") {
+		t.Fatalf("entries older than the window were not evicted:\n%s", raw)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("temporary files left next to the history file: %v", entries)
+	}
+
+	// Restart with the same window restores exactly the same state.
+	if got := NewExecutionTracker(window, 1.0, 0.0, logFile).SuccessRate(); math.Abs(got-before) > 1e-9 {
+		t.Fatalf("restarted SuccessRate() = %v, want restored %v", got, before)
+	}
+
+	// Restart with a smaller window keeps only its newest entries: job-4..job-7 -> 1 FAIL (job-6), 3 OK.
+	if got, want := NewExecutionTracker(4, 1.0, 0.0, logFile).SuccessRate(), (3.0+1.0)/(4.0+1.0); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("restarted with window 4: SuccessRate() = %v, want %v", got, want)
+	}
+}
+
+func TestWriteFileAtomicReplacesContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "history.log")
+	for _, content := range []string{"first\n", "second\n"} {
+		if err := writeFileAtomic(path, []byte(content)); err != nil {
+			t.Fatalf("writeFileAtomic: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != content {
+			t.Fatalf("content = %q, %v; want %q", got, err, content)
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		t.Fatalf("temporary files left behind: %v", entries)
+	}
 }

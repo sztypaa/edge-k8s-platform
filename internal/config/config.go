@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	"k8s-mqtt-agent/internal/model"
@@ -32,6 +34,7 @@ type ScoringConfig struct {
 	SuccessWindowSize  int
 	LaplaceAlpha       float64
 	LaplaceBeta        float64
+	HistoryFile        string
 }
 
 // DefaultScoringConfig returns the default objective and Laplace window settings.
@@ -41,8 +44,8 @@ type ScoringConfig struct {
 //     BaseNorm = (0.4*cpu + 0.2*mem + 0.4*cached + 0.2*linkFactor) / 1.2, w_sr = 0.25, Scale = 1000;
 //   - link factors: wired 1.0, wifi 0.5, unstable 0.0;
 //   - SuccessRate = (s + alpha) / (n + alpha + beta) over the last N = 20 tasks with alpha = 1, beta = 0,
-//     so a new cluster starts with the maximum SuccessRate = 1 and only failures (Failed, Timeout,
-//     FailedToCreate, resignation or disconnect after the best bid) lower it.
+//     so a new cluster starts with the maximum SuccessRate = 1 and only actual faults (Failed, Timeout,
+//     FailedToCreate, or disconnect after the best bid) lower it.
 //
 // Build custom settings from this value rather than from a partial ScoringConfig literal:
 // fields left at zero are used as zero weights (see [ScoringConfig.WithDefaults]).
@@ -104,14 +107,31 @@ type Config struct {
 	Scoring        ScoringConfig     // objective function and success-rate window parameters
 }
 
+// HistoryFileName is the default name of the file storing the last N task outcomes.
+const HistoryFileName = "task_history.log"
+
+// DefaultHistoryFile returns the default path of the task history file: task_history.log next to the
+// agent binary, i.e. <install_dir>/task_history.log for a deployed agent. If the binary location is
+// unknown, it falls back to a per-cluster file in the OS temp directory.
+func DefaultHistoryFile(clusterID string) string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), HistoryFileName)
+	}
+	if clusterID == "" {
+		clusterID = DefaultClusterID
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("k8s-mqtt-agent-%s-%s", clusterID, HistoryFileName))
+}
+
 // LoadConfig returns [Config] initialized from environment variables with default values.
 func LoadConfig() Config {
+	clusterID := envutil.GetEnv("CLUSTER_ID", DefaultClusterID)
 	link, err := model.ParseLinkQuality(envutil.GetEnv("LINK_QUALITY", model.LinkWired.String()))
 	if err != nil {
 		log.Printf("[WARN] LINK_QUALITY: %v, using %s", err, model.LinkWired)
 	}
 	return Config{
-		ClusterID:      envutil.GetEnv("CLUSTER_ID", DefaultClusterID),
+		ClusterID:      clusterID,
 		K8sNamespace:   envutil.GetEnv("K8S_NAMESPACE", DefaultK8sNamespace),
 		MQTTBroker:     envutil.GetEnv("MQTT_BROKER", protocol.DefaultMQTTBroker),
 		Kubeconfig:     envutil.GetEnv("KUBECONFIG", os.Getenv("HOME")+"/.kube/config"),
@@ -131,6 +151,7 @@ func LoadConfig() Config {
 			SuccessWindowSize:  envutil.GetIntEnv("SUCCESS_WINDOW_SIZE", model.DefaultSuccessWindowSize),
 			LaplaceAlpha:       envutil.GetNonNegativeFloatEnv("SUCCESS_LAPLACE_ALPHA", model.DefaultLaplaceAlpha),
 			LaplaceBeta:        envutil.GetNonNegativeFloatEnv("SUCCESS_LAPLACE_BETA", model.DefaultLaplaceBeta),
+			HistoryFile:        envutil.GetEnv("SUCCESS_HISTORY_FILE", DefaultHistoryFile(clusterID)),
 		},
 	}
 }
