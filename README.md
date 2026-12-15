@@ -51,9 +51,37 @@ edge-k8s-platform/
    - Strategia jest wybierana przy uruchomieniu aplikacji i pozostaje stała w czasie jej działania. Konfiguracja odbywa się przez flagę startową CLI `-strategy` (np. `go run ./dispatcher -strategy=reauction`) lub zmienną środowiskową `DISPATCHER_STRATEGY=fallback|reauction`.
 5. **Wynik zadania (`clusterless/results`)**: Po zakończeniu Poda agent zwalnia rezerwację i publikuje `TaskResult`.
 
-### Wymienne funkcje celu (`internal/objective`) i `Success Rate`
+### Funkcja celu (`Score`)
 
-Funkcja celu jest wydzielona w pakiecie `internal/objective` (typ `objective.Func`). Każdy agent utrzymuje w pamięci okno przesuwne ostatnich $N$ zadań (`ExecutionTracker` w `internal/model/history.go`) i liczy niezawodność z wygładzaniem Laplace'a:
+Funkcje celu są wydzielone w pakiecie `internal/objective` (typ `objective.Func`). W systemie dostępne są dwa wbudowane warianty przełączane w `deploy/config.yaml` (`agent.scoring.objective`) lub zmienną `OBJECTIVE_FUNCTION`: rozszerzony **`reliability`** (domyślny) oraz pierwotny **`legacy`**. Własną funkcję celu można też wstrzyknąć bezpośrednio w kodzie Go opcją konstruktora `WithObjective(fn)` (w `centralized_agent` i `distributed_agent`).
+
+#### Wariant bazowy (`legacy`)
+
+Każda składowa jest ułamkiem od 0 do 1, więc wynik nie zależy od wielkości klastra:
+
+```text
+cpu    = (wolne CPU - CPU zadania) / CPU klastra          (obcięte do 0..1)
+mem    = (wolna pamięć - pamięć zadania) / pamięć klastra (obcięte do 0..1)
+cached = 1, jeśli obraz jest już na węźle, inaczej 0
+
+Score = 1000 * (0.4 * cpu + 0.2 * mem + 0.4 * cached)
+```
+
+Przykłady (zadanie 500m CPU, 256 MiB, klaster 4 CPU, 4 GiB):
+
+| Klaster | Score |
+| --- | --- |
+| pusty, bez obrazu | 537 |
+| w połowie zajęty, z obrazem | 637 |
+| prawie pełny, z obrazem | 412 |
+
+Obraz na węźle oznacza szybszy start (bez pobierania), dlatego ma dużą wagę, ale nie wygrywa z klastrem, który jest prawie pełny. Oferta zawiera też `total_cpu_milli` i `total_mem_mib`, żeby dało się sprawdzić wynik.
+
+#### Wariant rozszerzony z niezawodnością i jakością łącza (`reliability`, domyślny)
+
+Rozszerza wariant bazowy o dwa parametry:
+1. **Jakość połączenia z brokerem (`LinkQuality`)** — stała deklarowana dla klastra przy starcie (`0 = wired`, `1 = wifi`, `2 = unstable`), przeliczana na współczynnik `linkFactor` z `[0, 1]` (domyślnie `1.0 / 0.5 / 0.0`, waga `w_link = 0.2`).
+2. **Wskaźnik powodzenia (`SuccessRate`)** — każdy agent utrzymuje w pamięci okno przesuwne ostatnich `N` zadań (`ExecutionTracker` w `internal/model/history.go`) i liczy niezawodność z wygładzaniem Laplace'a:
 
 ```text
 SuccessRate = (s + alpha) / (n + alpha + beta)
@@ -63,15 +91,14 @@ Domyślnie `alpha = 1`, `beta = 0`, więc nowy klaster (puste okno) startuje z m
 
 `SuccessRate` obniżają zarówno zadania niewykonane poprawnie (`Failed`, `Timeout`, `FailedToCreate`), jak i zadania nieprzyjęte pomimo złożenia najlepszej oferty (rezygnacja `RES` oraz rozłączenie z brokerem MQTT po wysłaniu najlepszej oferty).
 
-Wbudowane funkcje celu (przełączane w `deploy/config.yaml` przez `agent.scoring.objective` lub zmienną `OBJECTIVE_FUNCTION`):
-- **`reliability` (domyślna)**: znormalizowana kombinacja liniowa zasobów, obrazu, statycznej jakości połączenia z brokerem (`LinkQuality`: `0=wired`, `1=wifi`, `2=unstable`) i `SuccessRate`:
-  ```text
-  BaseNorm = (w_cpu * cpu + w_mem * mem + w_img * cached + w_link * linkFactor) / (w_cpu + w_mem + w_img + w_link)
-  Score    = Scale * ((1 - w_sr) * BaseNorm + w_sr * SuccessRate)
-  ```
-- **`legacy`**: pierwotny wzór oparty wyłącznie na zasobach i cache'u obrazu (`Scale * (w_cpu * cpu + w_mem * mem + w_img * cached)`).
+Wzór końcowy (`w_sr = 0.25`, `Scale = 1000`):
 
-Własną funkcję celu można wstrzyknąć bezpośrednio w kodzie Go opcją konstruktora `WithObjective(fn)` (w `centralized_agent` i `distributed_agent`). Wszystkie wagi, rozmiar okna $N$ oraz stałe Laplace'a są konfigurowalne w `deploy/config.example.yaml` i `tools/configgen`.
+```text
+BaseNorm = (w_cpu * cpu + w_mem * mem + w_img * cached + w_link * linkFactor) / (w_cpu + w_mem + w_img + w_link)
+Score    = Scale * ((1 - w_sr) * BaseNorm + w_sr * SuccessRate)
+```
+
+Wszystkie wagi, współczynniki jakości łącza, rozmiar okna `N` oraz stałe Laplace'a są zdefiniowane w `internal/objective/objective.go` i `internal/model/history.go` oraz konfigurowalne w `deploy/config.example.yaml` i `tools/configgen`.
 
 ## Wdrożenie fizyczne (ARM64)
 Repozytorium zawiera gotową paczkę `rpi-agent-deploy.tar.gz` (binarka + usługa systemd).
