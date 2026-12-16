@@ -15,6 +15,10 @@ const (
 	DefaultTombstoneTTL  = 5 * time.Minute
 	DefaultBoardTick     = 25 * time.Millisecond
 	DefaultMaxAttempts   = 3
+
+	// Default refresh of the K8s resource snapshot and TTL of a freshly pulled image in the local cache.
+	DefaultMetricsRefreshInterval = 1 * time.Second
+	DefaultLocalImageCacheTTL     = 30 * time.Second
 )
 
 // EventType identifies a message type on TopicBoardEvents.

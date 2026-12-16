@@ -17,6 +17,8 @@ Na maszynie wirtualnej zostaje sam RabbitMQ:
 ssh main-kubernetes@192.168.1.120 "pkill -x dispatcher-bin || true"
 ```
 
+Kroki 2–3 można też zrobić konfiguratorem: parametry ustawia się w `deploy/config.yaml`, a `go run ./tools/configgen`, `build.sh` i `deploy.sh` budują i wgrywają agentów (opis w `tools/configgen/README.md`).
+
 ### Krok 2: Zbuduj osobną binarkę `distributed_agent` (ARM64) i prześlij na oba Raspberry Pi
 
 Na swoim komputerze (z katalogu `edge-k8s-platform`):
@@ -59,6 +61,23 @@ Prawidłowy start wypisze:
 
 
 ---
+
+## Testy
+
+Testy scenariuszy protokołu na symulowanej szynie MQTT (bez sprzętu):
+
+```bash
+go test -count=1 ./distributed_agent
+```
+
+`scenarios_test.go` sprawdza m.in. jednokrotne wykonanie każdego zadania przy losowych opóźnieniach wiadomości i różnych oknach czasowych, zdublowane dostarczenie wiadomości (QoS 1) i restart agenta. Test `TestClaimDelayedBeyondClaimWindowRunsOnce` pokazuje znane ograniczenie: gdy konkurencyjne `TASK_TAKEN` dotrze później niż `CLAIM_WINDOW`, zadanie wykona się na dwóch klastrach. Jest domyślnie pomijany, uruchamia się go z `DRAB_KNOWN_ISSUES=1`.
+
+Testy na sprzęcie (agenci rozproszeni muszą działać, dispatcher nie jest potrzebny):
+
+```bash
+DRAB_AGENTS=http://192.168.1.100:8080,http://192.168.1.110:8080 \
+MQTT_BROKER=tcp://192.168.1.120:1883 go test -count=1 -v -run DRAB ./tests
+```
 
 ## Zmienne środowiskowe (`distributed_agent`)
 

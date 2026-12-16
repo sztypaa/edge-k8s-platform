@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared settings for run_b1.sh, run_b2.sh and run_b3.sh. Run them on the VM.
+# Shared settings for run_b1.sh ... run_b6.sh. Run them on the VM.
 set -euo pipefail
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,8 +8,31 @@ export PATH="/usr/local/go/bin:${HOME}/go/bin:/snap/bin:${PATH}"
 
 REGISTRY="${REGISTRY:-sztypaa/rpi-task}"
 read -r -a WORKERS <<< "${WORKERS:-pi@192.168.1.100 pi@192.168.1.110}"
-DISPATCHER="${DISPATCHER:-http://127.0.0.1:8080}"
-RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results}"
+
+# MODE=centralized: tasks go to the dispatcher on the VM (Stage I).
+# MODE=distributed: tasks go to the distributed agents on the Raspberry Pi in turn (Stage II, DRAB).
+MODE="${MODE:-centralized}"
+case "${MODE}" in
+  centralized)
+    DISPATCHER="${DISPATCHER:-http://127.0.0.1:8080}"
+    RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results}"
+    ;;
+  distributed)
+    if [[ -z "${DISPATCHER:-}" ]]; then
+      agents=()
+      for worker in "${WORKERS[@]}"; do
+        agents+=("http://${worker#*@}:${AGENT_PORT:-8080}")
+      done
+      DISPATCHER="$(IFS=,; echo "${agents[*]}")"
+    fi
+    # Stage II results are kept apart from Stage I
+    RESULTS_DIR="${RESULTS_DIR:-${HOME}/bench-results/distributed}"
+    ;;
+  *)
+    echo "MODE must be centralized or distributed, got '${MODE}'" >&2
+    exit 1
+    ;;
+esac
 LOADGEN=/tmp/loadgen-bin
 
 if [[ -z "${TASK_CMD:-}" ]]; then
@@ -21,13 +44,13 @@ mkdir -p "${RESULTS_DIR}"
 (cd "${REPO_DIR}" && go build -o "${LOADGEN}" ./bench/loadgen)
 
 loadgen() {
-  "${LOADGEN}" -dispatcher "${DISPATCHER}" "$@"
+  "${LOADGEN}" -dispatcher "${DISPATCHER}" ${BROKER:+-broker "${BROKER}"} "$@"
 }
 
 # Non-interactive ssh to the Raspberry Pi (same password for ssh and sudo, as in deploy_and_test.sh)
 setup_ssh() {
   if [[ -z "${SSH_PASS:-}" ]]; then
-    echo "Set SSH_PASS (password of user pi), it is needed to remove images from the Raspberry Pi" >&2
+    echo "Set SSH_PASS (password of user pi), it is needed for ssh and sudo on the Raspberry Pi" >&2
     exit 1
   fi
   ASKPASS_SCRIPT="$(mktemp)"

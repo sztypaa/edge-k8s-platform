@@ -8,11 +8,6 @@ import (
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
-const (
-	defaultMetricsRefreshInterval = 1 * time.Second
-	defaultLocalImageCacheTTL     = 30 * time.Second
-)
-
 // Config holds configuration for the decentralized DRAB agent.
 type Config struct {
 	config.Config
@@ -50,8 +45,8 @@ func LoadConfig() Config {
 		TombstoneTTL:           envutil.GetDurationEnv("TOMBSTONE_TTL", protocol.DefaultTombstoneTTL),
 		BoardTick:              envutil.GetDurationEnv("BOARD_TICK", protocol.DefaultBoardTick),
 		MaxAttempts:            envutil.GetIntEnv("MAX_ATTEMPTS", protocol.DefaultMaxAttempts),
-		MetricsRefreshInterval: envutil.GetDurationEnv("METRICS_REFRESH_INTERVAL", defaultMetricsRefreshInterval),
-		LocalImageCacheTTL:     envutil.GetDurationEnv("LOCAL_IMAGE_CACHE_TTL", defaultLocalImageCacheTTL),
+		MetricsRefreshInterval: envutil.GetDurationEnv("METRICS_REFRESH_INTERVAL", protocol.DefaultMetricsRefreshInterval),
+		LocalImageCacheTTL:     envutil.GetDurationEnv("LOCAL_IMAGE_CACHE_TTL", protocol.DefaultLocalImageCacheTTL),
 	}
 }
 
@@ -99,10 +94,10 @@ func (c Config) withDefaults() Config {
 		c.MaxAttempts = protocol.DefaultMaxAttempts
 	}
 	if c.MetricsRefreshInterval <= 0 {
-		c.MetricsRefreshInterval = defaultMetricsRefreshInterval
+		c.MetricsRefreshInterval = protocol.DefaultMetricsRefreshInterval
 	}
 	if c.LocalImageCacheTTL <= 0 {
-		c.LocalImageCacheTTL = defaultLocalImageCacheTTL
+		c.LocalImageCacheTTL = protocol.DefaultLocalImageCacheTTL
 	}
 	return c
 }
