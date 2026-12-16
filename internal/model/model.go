@@ -2,17 +2,40 @@ package model
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
+// LinkQuality is a static, per-cluster declaration of the network link to the MQTT broker (0 is best).
+type LinkQuality uint8
+
 const (
-	ScoreWeightCPU   = 0.4
-	ScoreWeightMem   = 0.2
-	ScoreWeightImage = 0.4
-	ScoreScale       = 1000
+	LinkWired    LinkQuality = iota // stable wired connection
+	LinkWiFi                        // Wi-Fi
+	LinkUnstable                    // very unreliable signal (train, crowded place)
 )
+
+var linkQualityNames = [...]string{"wired", "wifi", "unstable"}
+
+func (q LinkQuality) String() string {
+	if int(q) < len(linkQualityNames) {
+		return linkQualityNames[q]
+	}
+	return fmt.Sprintf("LinkQuality(%d)", q)
+}
+
+// ParseLinkQuality accepts a name (wired, wifi, unstable) or its number (0, 1, 2).
+func ParseLinkQuality(s string) (LinkQuality, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	for i, name := range linkQualityNames {
+		if s == name || s == fmt.Sprint(i) {
+			return LinkQuality(i), nil
+		}
+	}
+	return 0, fmt.Errorf("invalid link quality %q (wired/0, wifi/1 or unstable/2)", s)
+}
 
 // Re-export protocol DTOs as type aliases for backward compatibility within agent packages.
 type TaskCFP = protocol.TaskCFP
@@ -20,45 +43,21 @@ type BidPayload = protocol.BidPayload
 type AckPayload = protocol.AckPayload
 type TaskResult = protocol.TaskResult
 
-// ClusterResources is contains data used for calculation of score by [ClusterResources.CalculateScore]
+// ClusterResources holds the current resource, cache, and reliability state of a cluster
+// used by an objective function to score an auction bid.
 type ClusterResources struct {
 	AvailCPUMilli int64
 	AvailMemMiB   int64
 	TotalCPUMilli int64
 	TotalMemMiB   int64
 	ImageCached   bool
+	SuccessRate   float64
+	LinkQuality   LinkQuality
 }
 
-// CanFit checks if task specified by [protocol.TaskCFP] can fit in cluster
+// CanFit checks if task specified by [protocol.TaskCFP] can fit in cluster.
 func (r ClusterResources) CanFit(task protocol.TaskCFP) bool {
 	return r.AvailCPUMilli >= task.MinCPUMilli && r.AvailMemMiB >= task.MinMemMiB
-}
-
-// CalculateScore calculates score used in auction for given task
-func (r ClusterResources) CalculateScore(task protocol.TaskCFP) int64 {
-	return Score(r.AvailCPUMilli, r.AvailMemMiB, r.TotalCPUMilli, r.TotalMemMiB, r.ImageCached, task)
-}
-
-// Score calculates score used in auction for given task
-// Score = 1000 * (0.4*cpu + 0.2*mem + 0.4*cached), where cpu and mem are the
-// share of the cluster that stays free after the task is placed.
-func Score(availCPU, availMem, totalCPU, totalMem int64, imageCached bool, task protocol.TaskCFP) int64 {
-	if totalCPU <= 0 || totalMem <= 0 {
-		return 0
-	}
-	cpuRatio := ratio(availCPU-task.MinCPUMilli, totalCPU)
-	memRatio := ratio(availMem-task.MinMemMiB, totalMem)
-
-	score := ScoreWeightCPU*cpuRatio + ScoreWeightMem*memRatio
-	if imageCached {
-		score += ScoreWeightImage
-	}
-	return int64(score * ScoreScale)
-}
-
-// ratio calculates ratio between left and right, capped in [0; 1] range
-func ratio(left, total int64) float64 {
-	return min(max(float64(left)/float64(total), 0), 1)
 }
 
 // ReservationTracker is used to keep track how much resources each task requires

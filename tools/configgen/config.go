@@ -13,6 +13,8 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"k8s-mqtt-agent/internal/config"
+	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
@@ -100,21 +102,58 @@ type DRAB struct {
 	LocalImageCacheTTL     Duration `json:"local_image_cache_ttl"`
 }
 
+// LinkQualitySpec accepts either a string ("wired", "wifi", "unstable") or number (0, 1, 2) in YAML/JSON.
+type LinkQualitySpec string
+
+func (q *LinkQualitySpec) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*q = LinkQualitySpec(s)
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(b, &n); err == nil {
+		*q = LinkQualitySpec(strconv.Itoa(n))
+		return nil
+	}
+	return fmt.Errorf("link_quality must be 0..2 or wired/wifi/unstable, got %s", b)
+}
+
+// Scoring holds parameters of the auction objective function and the Laplace-smoothed success-rate window.
+type Scoring struct {
+	Objective          string  `json:"objective"`
+	Scale              int64   `json:"scale"`
+	WeightCPU          float64 `json:"weight_cpu"`
+	WeightMem          float64 `json:"weight_mem"`
+	WeightImage        float64 `json:"weight_image"`
+	WeightSuccessRate  float64 `json:"weight_success_rate"`
+	WeightLinkQuality  float64 `json:"weight_link_quality"`
+	LinkFactorWired    float64 `json:"link_factor_wired"`
+	LinkFactorWiFi     float64 `json:"link_factor_wifi"`
+	LinkFactorUnstable float64 `json:"link_factor_unstable"`
+	SuccessWindowSize  int     `json:"success_window_size"`
+	LaplaceAlpha       float64 `json:"laplace_alpha"`
+	LaplaceBeta        float64 `json:"laplace_beta"`
+	HistoryFile        string  `json:"history_file,omitempty"`
+}
+
 type Agent struct {
 	Namespace      string   `json:"namespace"`
 	Kubeconfig     string   `json:"kubeconfig"`
 	MetricsTimeout Duration `json:"metrics_timeout"`
 	InstallDir     string   `json:"install_dir"`
+	Scoring        Scoring  `json:"scoring"`
 	DRAB           DRAB     `json:"drab"`
 }
 
 type Cluster struct {
-	ID      string `json:"id"`
-	Host    string `json:"host,omitempty"`
-	SSHUser string `json:"ssh_user"`
-	Arch    string `json:"arch"`
-	Mode    string `json:"mode"`
-	Agent   Agent  `json:"agent"`
+	ID          string          `json:"id"`
+	Host        string          `json:"host,omitempty"`
+	SSHUser     string          `json:"ssh_user"`
+	Arch        string          `json:"arch"`
+	Mode        string          `json:"mode"`
+	LinkQuality LinkQualitySpec `json:"link_quality"`
+	Agent       Agent           `json:"agent"`
 }
 
 type Config struct {
@@ -158,6 +197,21 @@ func Defaults() Config {
 			Kubeconfig:     defaultKubeconfig,
 			MetricsTimeout: Duration(config.DefaultMetricsTimeout),
 			InstallDir:     defaultInstallDir,
+			Scoring: Scoring{
+				Objective:          objective.DefaultObjective,
+				Scale:              objective.DefaultScale,
+				WeightCPU:          objective.DefaultWeightCPU,
+				WeightMem:          objective.DefaultWeightMem,
+				WeightImage:        objective.DefaultWeightImage,
+				WeightSuccessRate:  objective.DefaultWeightSuccessRate,
+				WeightLinkQuality:  objective.DefaultWeightLinkQuality,
+				LinkFactorWired:    objective.DefaultLinkFactorWired,
+				LinkFactorWiFi:     objective.DefaultLinkFactorWiFi,
+				LinkFactorUnstable: objective.DefaultLinkFactorUnstable,
+				SuccessWindowSize:  model.DefaultSuccessWindowSize,
+				LaplaceAlpha:       model.DefaultLaplaceAlpha,
+				LaplaceBeta:        model.DefaultLaplaceBeta,
+			},
 			DRAB: DRAB{
 				HTTPAddr:               protocol.DefaultHTTPAddr,
 				AllowLocalExecution:    defaultAllowLocalExecution,
@@ -206,12 +260,23 @@ func Load(data []byte) (Config, error) {
 	}
 
 	cfg := Config{Mode: normalizeMode(fc.Mode), Broker: fc.Broker, Dispatcher: fc.Dispatcher, Agent: fc.Agent}
+	cfg.Agent.Scoring.Objective = objective.NormalizeName(cfg.Agent.Scoring.Objective)
 	for i, raw := range fc.Clusters {
-		c := Cluster{Arch: defaultArch, SSHUser: defaultSSHUser, Mode: cfg.Mode, Agent: cfg.Agent}
+		c := Cluster{
+			Arch:        defaultArch,
+			SSHUser:     defaultSSHUser,
+			Mode:        cfg.Mode,
+			LinkQuality: LinkQualitySpec(model.LinkWired.String()),
+			Agent:       cfg.Agent,
+		}
 		if err := decodeStrict(raw, &c); err != nil {
 			return Config{}, fmt.Errorf("clusters[%d]: %w", i, err)
 		}
 		c.Mode = normalizeMode(c.Mode)
+		if lq, err := model.ParseLinkQuality(string(c.LinkQuality)); err == nil {
+			c.LinkQuality = LinkQualitySpec(lq.String())
+		}
+		c.Agent.Scoring.Objective = objective.NormalizeName(c.Agent.Scoring.Objective)
 		cfg.Clusters = append(cfg.Clusters, c)
 	}
 	return cfg, nil
@@ -305,6 +370,9 @@ func (c Config) Validate() (errs, warns []string) {
 		if !validArchs[cl.Arch] {
 			errf("%s: arch %q is invalid (arm64, amd64 or arm)", name, cl.Arch)
 		}
+		if _, err := model.ParseLinkQuality(string(cl.LinkQuality)); err != nil {
+			errf("%s: link_quality: %v", name, err)
+		}
 		if cl.Host == "" {
 			warnf("%s: host is empty, deploy.sh and bench.env skip this cluster", name)
 		}
@@ -336,6 +404,7 @@ func validateAgent(errf, warnf func(string, ...any), name string, cl Cluster) {
 	checkValue(errf, name+": agent.kubeconfig", a.Kubeconfig)
 	checkValue(errf, name+": agent.install_dir", a.InstallDir)
 	checkPositive(errf, name+": agent.metrics_timeout", a.MetricsTimeout)
+	validateScoring(errf, warnf, name, a.Scoring)
 
 	if cl.Mode != ModeDistributed {
 		return
@@ -372,6 +441,54 @@ func validateAgent(errf, warnf func(string, ...any), name string, cl Cluster) {
 	}
 	if d.BoardTick >= d.ClaimWindow {
 		warnf("%s: agent.drab.board_tick (%s) is not shorter than claim_window (%s)", name, d.BoardTick, d.ClaimWindow)
+	}
+}
+
+func validateScoring(errf, warnf func(string, ...any), name string, s Scoring) {
+	if _, err := objective.Parse(s.Objective, objective.DefaultParams()); err != nil {
+		errf("%s: agent.scoring.objective %q is invalid (%s or %s)", name, s.Objective, objective.NameReliability, objective.NameLegacy)
+	}
+	if s.Scale < 1 {
+		errf("%s: agent.scoring.scale must be at least 1", name)
+	}
+	if s.SuccessWindowSize < 1 {
+		errf("%s: agent.scoring.success_window_size must be at least 1", name)
+	}
+	for _, f := range []struct {
+		k string
+		v float64
+	}{
+		{"weight_cpu", s.WeightCPU}, {"weight_mem", s.WeightMem}, {"weight_image", s.WeightImage},
+		{"weight_success_rate", s.WeightSuccessRate}, {"weight_link_quality", s.WeightLinkQuality},
+		{"link_factor_wired", s.LinkFactorWired}, {"link_factor_wifi", s.LinkFactorWiFi}, {"link_factor_unstable", s.LinkFactorUnstable},
+		{"laplace_alpha", s.LaplaceAlpha}, {"laplace_beta", s.LaplaceBeta},
+	} {
+		if f.v < 0 {
+			errf("%s: agent.scoring.%s must not be negative", name, f.k)
+		}
+	}
+	for _, f := range []struct {
+		k string
+		v float64
+	}{
+		{"weight_success_rate", s.WeightSuccessRate},
+		{"link_factor_wired", s.LinkFactorWired}, {"link_factor_wifi", s.LinkFactorWiFi}, {"link_factor_unstable", s.LinkFactorUnstable},
+	} {
+		if f.v > 1 {
+			errf("%s: agent.scoring.%s (%g) must be between 0 and 1", name, f.k, f.v)
+		}
+	}
+	if s.WeightCPU+s.WeightMem+s.WeightImage+s.WeightLinkQuality == 0 {
+		warnf("%s: agent.scoring base weights (weight_cpu, weight_mem, weight_image, weight_link_quality) are all 0", name)
+	}
+	if objective.NormalizeName(s.Objective) == objective.NameReliability && s.WeightSuccessRate == 0 {
+		warnf("%s: agent.scoring.weight_success_rate is 0, reliability objective ignores success rate", name)
+	}
+	if s.HistoryFile != "" {
+		if !strings.HasPrefix(s.HistoryFile, "/") {
+			errf("%s: agent.scoring.history_file %q must be an absolute path", name, s.HistoryFile)
+		}
+		checkValue(errf, name+": agent.scoring.history_file", s.HistoryFile)
 	}
 }
 

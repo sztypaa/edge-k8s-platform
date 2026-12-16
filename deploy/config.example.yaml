@@ -26,6 +26,22 @@ agent:
   kubeconfig: /etc/rancher/k3s/k3s.yaml
   metrics_timeout: 3s
   install_dir: /home/pi/work/rpi-deploy
+  # Auction objective function and sliding-window Laplace success rate (used in both modes).
+  scoring:
+    objective: reliability      # reliability (default, uses success rate) | legacy (CPU + Mem + Image only)
+    scale: 1000
+    weight_cpu: 0.4
+    weight_mem: 0.2
+    weight_image: 0.4
+    weight_success_rate: 0.25
+    weight_link_quality: 0.2
+    link_factor_wired: 1.0      # 0 / wired - stable cable link
+    link_factor_wifi: 0.5       # 1 / wifi - standard wireless link
+    link_factor_unstable: 0.0    # 2 / unstable - unreliable mobile/crowded link
+    success_window_size: 20     # N - number of recent task outcomes kept in the window
+    laplace_alpha: 1.0          # alpha in (s + alpha) / (n + alpha + beta)
+    laplace_beta: 0.0           # beta in (s + alpha) / (n + alpha + beta); 0 = new cluster starts at SuccessRate 1
+    # history_file: /home/pi/work/rpi-deploy/task_history.log  # optional; defaults to <install_dir>/task_history.log (last success_window_size tasks)
   # Used only in distributed mode.
   drab:
     http_addr: ":8080"
@@ -49,10 +65,12 @@ clusters:
     host: 192.168.1.100
     ssh_user: pi
     arch: arm64
+    link_quality: wired         # wired (0, default) | wifi (1) | unstable (2)
   - id: rpi-2
     host: 192.168.1.110
     ssh_user: pi
     arch: arm64
+    link_quality: wifi
     # Example override for one cluster (tasks sent to rpi-2 always run on another cluster):
     # agent:
     #   drab:

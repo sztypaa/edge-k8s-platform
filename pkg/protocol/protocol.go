@@ -103,14 +103,16 @@ func (t *TaskCFP) ApplyDefaults() {
 
 // BidPayload represents an auction offer submitted by a cluster.
 type BidPayload struct {
-	TaskID        string `json:"task_id"`
-	ClusterID     string `json:"cluster_id"`
-	AvailCPUMilli int64  `json:"avail_cpu_milli"`
-	AvailMemMiB   int64  `json:"avail_mem_mib"`
-	TotalCPUMilli int64  `json:"total_cpu_milli"`
-	TotalMemMiB   int64  `json:"total_mem_mib"`
-	ImageCached   bool   `json:"image_cached"`
-	Score         int64  `json:"score"`
+	TaskID        string  `json:"task_id"`
+	ClusterID     string  `json:"cluster_id"`
+	AvailCPUMilli int64   `json:"avail_cpu_milli"`
+	AvailMemMiB   int64   `json:"avail_mem_mib"`
+	TotalCPUMilli int64   `json:"total_cpu_milli"`
+	TotalMemMiB   int64   `json:"total_mem_mib"`
+	ImageCached   bool    `json:"image_cached"`
+	SuccessRate   float64 `json:"success_rate"`
+	LinkQuality   uint8   `json:"link_quality"`
+	Score         int64   `json:"score"`
 }
 
 // AckPayload represents a confirmation (ACK) or resignation (RES) from the winning cluster.

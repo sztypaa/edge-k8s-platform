@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
@@ -423,5 +426,166 @@ func TestClaimDelayedBeyondClaimWindowRunsOnce(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if runs := l.runsOf("late-claim"); len(runs) != 1 {
 		t.Fatalf("executed %d times on %v, want exactly once", len(runs), runs)
+	}
+}
+
+func TestReliabilityObjectiveRoutesAwayFromFailingClusterUnlikeLegacy(t *testing.T) {
+	runScenario := func(t *testing.T, objName string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		bus := newFakeBus()
+		cfg := func(id string) Config {
+			c := testConfig(id)
+			c.Scoring.Objective = objName
+			c.Scoring.SuccessWindowSize = 4
+			return c
+		}
+
+		// rpi-1 has slightly more CPU (4200m vs 4000m) so it wins initially,
+		// but fails every task it runs.
+		failExec := newFakeExecutor("rpi-1", func(_ context.Context, _ protocol.TaskCFP) (string, int64) {
+			return protocol.TaskStatusFailed, 5
+		})
+		okExec := newFakeExecutor("rpi-2", func(_ context.Context, _ protocol.TaskCFP) (string, int64) {
+			return protocol.TaskStatusSucceeded, 5
+		})
+
+		eng1 := NewBoardEngine(cfg("rpi-1"), newFakeResources(4200, 4096), failExec)
+		eng2 := NewBoardEngine(cfg("rpi-2"), newFakeResources(4000, 4096), okExec)
+		go eng1.Run(ctx)
+		go eng2.Run(ctx)
+		bus.attach(ctx, eng1)
+		bus.attach(ctx, eng2)
+
+		var lastCluster string
+		for i := 0; i < 4; i++ {
+			res, err := eng2.SubmitTask(ctx, protocol.TaskCFP{
+				TaskID: fmt.Sprintf("%s-%d", objName, i), Image: "busybox:latest",
+				Command: []string{"true"}, MinCPUMilli: 500, MinMemMiB: 128,
+			})
+			if err != nil {
+				t.Fatalf("%s task %d failed: %v", objName, i, err)
+			}
+			lastCluster = res.ClusterID
+		}
+		return lastCluster
+	}
+
+	if got := runScenario(t, objective.NameReliability); got != "rpi-2" {
+		t.Errorf("reliability objective kept sending tasks to failing cluster %s, want rpi-2", got)
+	}
+	if got := runScenario(t, objective.NameLegacy); got != "rpi-1" {
+		t.Errorf("legacy objective should keep picking higher-CPU cluster rpi-1, got %s", got)
+	}
+}
+
+func TestDisconnectWithBestBidLowersSuccessRateAndCustomObjectiveInjectionWorks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	bus := newFakeBus()
+	eng1 := NewBoardEngine(testConfig("rpi-1"), newFakeResources(4500, 4096), newFakeExecutor("rpi-1", nil))
+	eng2 := NewBoardEngine(testConfig("rpi-2"), newFakeResources(3000, 4096), newFakeExecutor("rpi-2", nil))
+	go eng1.Run(ctx)
+	go eng2.Run(ctx)
+	bus.attach(ctx, eng1)
+	bus.attach(ctx, eng2)
+
+	before := eng1.history.SuccessRate()
+	// Disconnect rpi-1 right after it places the best bid on TopicBoardEvents.
+	bus.deliverHook = func(sender, recipient string, ev protocol.BoardEvent) time.Duration {
+		if sender == "rpi-1" && recipient == "rpi-2" && ev.Type == protocol.EventBidUpdate {
+			go bus.disconnect("rpi-1")
+		}
+		return 0
+	}
+
+	res, err := eng2.SubmitTask(ctx, protocol.TaskCFP{
+		TaskID: "disc-best", Image: "busybox:latest", Command: []string{"true"}, MinCPUMilli: 500, MinMemMiB: 128,
+	})
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if res.ClusterID != "rpi-2" {
+		t.Fatalf("expected failover to rpi-2, got %s", res.ClusterID)
+	}
+	// The disconnect is handled asynchronously by eng1's actor loop, so wait for the penalty.
+	after := eng1.history.SuccessRate()
+	for deadline := time.Now().Add(2 * time.Second); after >= before && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		after = eng1.history.SuccessRate()
+	}
+	if after >= before {
+		t.Fatalf("rpi-1 SuccessRate should decrease after disconnecting with best bid: before=%v after=%v", before, after)
+	}
+
+	// Custom injected objective via WithObjective overrides scoring directly in code.
+	bus2 := newFakeBus()
+	lowScore := WithObjective(func(model.ClusterResources, protocol.TaskCFP) int64 { return 10 })
+	highScore := WithObjective(func(model.ClusterResources, protocol.TaskCFP) int64 { return 999 })
+	c1 := NewBoardEngine(testConfig("rpi-1"), newFakeResources(4000, 4096), newFakeExecutor("rpi-1", nil), lowScore)
+	c2 := NewBoardEngine(testConfig("rpi-2"), newFakeResources(1000, 4096), newFakeExecutor("rpi-2", nil), highScore)
+	go c1.Run(ctx)
+	go c2.Run(ctx)
+	bus2.attach(ctx, c1)
+	bus2.attach(ctx, c2)
+
+	customRes, err := c1.SubmitTask(ctx, protocol.TaskCFP{
+		TaskID: "custom-obj", Image: "busybox:latest", Command: []string{"true"}, MinCPUMilli: 500, MinMemMiB: 128,
+	})
+	if err != nil {
+		t.Fatalf("custom submit failed: %v", err)
+	}
+	if customRes.ClusterID != "rpi-2" {
+		t.Fatalf("custom injected objective picked %s, want rpi-2", customRes.ClusterID)
+	}
+}
+
+func TestResourceContentionDoesNotLowerSuccessRateAndRestartRestoresHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Burst exceeding single-cluster capacity forces claim-time resource withdrawal, which must NOT penalize SuccessRate.
+	bus := newFakeBus()
+	l := newLedger(40 * time.Millisecond)
+	clusters := startClusters(ctx, bus, l, testConfig, 2000, "rpi-1", "rpi-2")
+	submitBurst(ctx, clusters, "race", 6, 1500)
+	for _, cl := range clusters {
+		if got := cl.eng.history.SuccessRate(); got != 1.0 {
+			t.Fatalf("%s penalized for resource contention: SuccessRate = %v, want 1.0", cl.id, got)
+		}
+	}
+
+	// 2. Restarted agent with HistoryFile resumes with degraded SuccessRate instead of default 1.0.
+	historyPath := filepath.Join(t.TempDir(), "rpi1_history.log")
+	c1 := testConfig("rpi-1")
+	c1.Scoring.HistoryFile = historyPath
+
+	firstCtx, stopFirst := context.WithCancel(ctx)
+	bus2 := newFakeBus()
+	failExec := newFakeExecutor("rpi-1", func(context.Context, protocol.TaskCFP) (string, int64) {
+		return protocol.TaskStatusFailed, 5
+	})
+	eng1 := NewBoardEngine(c1, newFakeResources(4000, 4096), failExec)
+	go eng1.Run(firstCtx)
+	bus2.attach(firstCtx, eng1)
+
+	for i := 0; i < 3; i++ {
+		_, _ = eng1.SubmitTask(ctx, protocol.TaskCFP{
+			TaskID: fmt.Sprintf("fail-%d", i), Image: "busybox:latest", Command: []string{"false"}, MinCPUMilli: 500, MinMemMiB: 128,
+		})
+	}
+	beforeRestart := eng1.history.SuccessRate()
+	if beforeRestart >= 1.0 {
+		t.Fatalf("expected degraded SuccessRate before restart, got %v", beforeRestart)
+	}
+	stopFirst()
+	<-eng1.Done()
+
+	restarted := NewBoardEngine(c1, newFakeResources(4000, 4096), newFakeExecutor("rpi-1", nil))
+	if got := restarted.history.SuccessRate(); got != beforeRestart {
+		t.Fatalf("restarted agent SuccessRate = %v, want restored %v", got, beforeRestart)
 	}
 }

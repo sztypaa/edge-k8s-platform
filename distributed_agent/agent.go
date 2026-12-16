@@ -8,10 +8,23 @@ import (
 	"time"
 
 	"k8s-mqtt-agent/internal/k8s"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/protocol"
 
 	"k8s.io/client-go/kubernetes"
 )
+
+// Option customizes a decentralized DRAB [Agent] or [BoardEngine] (e.g. injecting a custom objective function).
+type Option func(*BoardEngine)
+
+// WithObjective overrides the configured objective function with fn.
+func WithObjective(fn objective.Func) Option {
+	return func(b *BoardEngine) {
+		if fn != nil {
+			b.objective = fn
+		}
+	}
+}
 
 type k8sPodExecutor struct {
 	clientset        *kubernetes.Clientset
@@ -33,8 +46,8 @@ type Agent struct {
 	httpServer *http.Server
 }
 
-// New constructs a decentralized DRAB Agent backed by clientset.
-func New(cfg Config, clientset *kubernetes.Clientset) *Agent {
+// New constructs a decentralized DRAB Agent backed by clientset and optional [Option] overrides.
+func New(cfg Config, clientset *kubernetes.Clientset, opts ...Option) *Agent {
 	cfg = cfg.withDefaults()
 	cache := k8s.NewResourceCache(clientset, cfg.MetricsRefreshInterval, cfg.MetricsTimeout, cfg.LocalImageCacheTTL)
 	executor := k8sPodExecutor{
@@ -43,7 +56,7 @@ func New(cfg Config, clientset *kubernetes.Clientset) *Agent {
 		clusterID:        cfg.ClusterID,
 		executionTimeout: cfg.ExecutionTimeout,
 	}
-	engine := NewBoardEngine(cfg, cache, executor)
+	engine := NewBoardEngine(cfg, cache, executor, opts...)
 	transport := NewMQTTTransport(cfg, engine)
 
 	mux := http.NewServeMux()
@@ -78,8 +91,8 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[INFO] DRAB agent %s listening for HTTP %s on %s",
-			a.cfg.ClusterID, protocol.EndpointSubmit, a.cfg.HTTPAddr)
+		log.Printf("[INFO] DRAB agent %s listening for HTTP %s on %s (link quality: %s)",
+			a.cfg.ClusterID, protocol.EndpointSubmit, a.cfg.HTTPAddr, a.cfg.LinkQuality)
 		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
