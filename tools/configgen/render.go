@@ -5,12 +5,15 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
 	"sigs.k8s.io/yaml"
+
+	"k8s-mqtt-agent/internal/config"
 )
 
 type envVar struct {
@@ -28,12 +31,32 @@ func brokerURL(b Broker, withCredentials bool) string {
 // AgentEnv returns the environment variables read by internal/config and distributed_agent/config.go.
 func AgentEnv(c Config, cl Cluster) []envVar {
 	a := cl.Agent
+	s := a.Scoring
+	historyFile := s.HistoryFile
+	if historyFile == "" {
+		historyFile = path.Join(a.InstallDir, config.HistoryFileName)
+	}
 	env := []envVar{
 		{"CLUSTER_ID", cl.ID},
 		{"K8S_NAMESPACE", a.Namespace},
 		{"MQTT_BROKER", brokerURL(c.Broker, true)},
 		{"KUBECONFIG", a.Kubeconfig},
 		{"METRICS_TIMEOUT", a.MetricsTimeout.String()},
+		{"LINK_QUALITY", string(cl.LinkQuality)},
+		{"OBJECTIVE_FUNCTION", s.Objective},
+		{"SCORE_SCALE", strconv.FormatInt(s.Scale, 10)},
+		{"SCORE_WEIGHT_CPU", formatFloat(s.WeightCPU)},
+		{"SCORE_WEIGHT_MEM", formatFloat(s.WeightMem)},
+		{"SCORE_WEIGHT_IMAGE", formatFloat(s.WeightImage)},
+		{"SCORE_WEIGHT_SUCCESS_RATE", formatFloat(s.WeightSuccessRate)},
+		{"SCORE_WEIGHT_LINK_QUALITY", formatFloat(s.WeightLinkQuality)},
+		{"SCORE_LINK_FACTOR_WIRED", formatFloat(s.LinkFactorWired)},
+		{"SCORE_LINK_FACTOR_WIFI", formatFloat(s.LinkFactorWiFi)},
+		{"SCORE_LINK_FACTOR_UNSTABLE", formatFloat(s.LinkFactorUnstable)},
+		{"SUCCESS_WINDOW_SIZE", strconv.Itoa(s.SuccessWindowSize)},
+		{"SUCCESS_LAPLACE_ALPHA", formatFloat(s.LaplaceAlpha)},
+		{"SUCCESS_LAPLACE_BETA", formatFloat(s.LaplaceBeta)},
+		{"SUCCESS_HISTORY_FILE", historyFile},
 	}
 	if cl.Mode != ModeDistributed {
 		return env
@@ -92,6 +115,10 @@ func BenchEnv(c Config) []envVar {
 	}
 	_, port, _ := net.SplitHostPort(c.Dispatcher.HTTPAddr)
 	return append(env, envVar{"DISPATCHER", "http://" + net.JoinHostPort("127.0.0.1", port)})
+}
+
+func formatFloat(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 func envFile(header string, env []envVar) string {

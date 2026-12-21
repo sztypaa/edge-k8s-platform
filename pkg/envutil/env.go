@@ -1,6 +1,7 @@
 package envutil
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -41,6 +42,28 @@ func GetBoolEnv(key string, fallback bool) bool {
 func GetIntEnv(key string, fallback int) int {
 	if val, ok := os.LookupEnv(key); ok {
 		if v, err := strconv.Atoi(val); err == nil && v > 0 {
+			return v
+		}
+	}
+	return fallback
+}
+
+// GetInt64Env parses a positive int64 from the environment variable named by key,
+// returning fallback if unset, invalid, or <= 0.
+func GetInt64Env(key string, fallback int64) int64 {
+	if val, ok := os.LookupEnv(key); ok {
+		if v, err := strconv.ParseInt(val, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return fallback
+}
+
+// GetNonNegativeFloatEnv parses a finite float64 >= 0 from the environment variable named by key,
+// returning fallback if unset, invalid, negative, NaN, or Inf.
+func GetNonNegativeFloatEnv(key string, fallback float64) float64 {
+	if val, ok := os.LookupEnv(key); ok {
+		if v, err := strconv.ParseFloat(val, 64); err == nil && v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			return v
 		}
 	}

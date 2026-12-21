@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s-mqtt-agent/internal/model"
+	"k8s-mqtt-agent/internal/objective"
 	"k8s-mqtt-agent/pkg/protocol"
 )
 
@@ -37,8 +39,8 @@ clusters:
 		t.Fatalf("unexpected errors: %v", errs)
 	}
 	cl := cfg.Clusters[0]
-	if cl.Mode != ModeDistributed || cl.Arch != "arm64" || cl.SSHUser != "pi" {
-		t.Errorf("mode/arch/ssh_user = %s/%s/%s, want distributed/arm64/pi", cl.Mode, cl.Arch, cl.SSHUser)
+	if cl.Mode != ModeDistributed || cl.Arch != "arm64" || cl.SSHUser != "pi" || cl.LinkQuality != "wired" {
+		t.Errorf("mode/arch/ssh_user/link_quality = %s/%s/%s/%s, want distributed/arm64/pi/wired", cl.Mode, cl.Arch, cl.SSHUser, cl.LinkQuality)
 	}
 	if cfg.Broker.Port != 1883 || cfg.Broker.User != protocol.DefaultMQTTUser {
 		t.Errorf("broker defaults not applied: %+v", cfg.Broker)
@@ -51,6 +53,12 @@ clusters:
 	}
 	if !cl.Agent.DRAB.AllowLocalExecution {
 		t.Error("allow_local_execution should default to true")
+	}
+	if cl.Agent.Scoring.Objective != objective.NameReliability || cl.Agent.Scoring.SuccessWindowSize != model.DefaultSuccessWindowSize {
+		t.Errorf("scoring defaults not applied: %+v", cl.Agent.Scoring)
+	}
+	if cl.Agent.Scoring.LaplaceAlpha != model.DefaultLaplaceAlpha || cl.Agent.Scoring.LaplaceBeta != model.DefaultLaplaceBeta {
+		t.Errorf("laplace defaults not applied: %+v", cl.Agent.Scoring)
 	}
 }
 
@@ -65,6 +73,7 @@ clusters:
   - id: rpi-1
   - id: rpi-2
     agent:
+      scoring: {objective: legacy, success_window_size: 50}
       drab: {allow_local_execution: false}
 `)
 	a1, a2 := cfg.Clusters[0].Agent, cfg.Clusters[1].Agent
@@ -73,6 +82,9 @@ clusters:
 	}
 	if a2.DRAB.AllowLocalExecution || !a1.DRAB.AllowLocalExecution {
 		t.Errorf("override leaked: rpi-1=%v rpi-2=%v", a1.DRAB.AllowLocalExecution, a2.DRAB.AllowLocalExecution)
+	}
+	if a1.Scoring.Objective != objective.NameReliability || a2.Scoring.Objective != objective.NameLegacy || a2.Scoring.SuccessWindowSize != 50 {
+		t.Errorf("scoring override mismatch: rpi-1=%+v rpi-2=%+v", a1.Scoring, a2.Scoring)
 	}
 }
 
@@ -110,13 +122,13 @@ func TestValidationErrors(t *testing.T) {
 broker: {host: 10.0.0.1}
 dispatcher: {strategy: roundrobin}
 clusters:
-  - {id: rpi-1, mode: distributed, agent: {drab: {max_attempts: 0, board_tick: 0s}}}
-  - {id: rpi-1, arch: x86}
+  - {id: rpi-1, mode: distributed, link_quality: lte, agent: {scoring: {objective: bogus, success_window_size: 0, weight_success_rate: 1.5, link_factor_wifi: 1.2, history_file: relative/history.log}, drab: {max_attempts: 0, board_tick: 0s}}}
+  - {id: rpi-1, arch: x86, link_quality: 3}
   - {id: "rpi/3"}
 `)
 	errs, _ := cfg.Validate()
 	joined := strings.Join(errs, "\n")
-	for _, want := range []string{"dispatcher.strategy", "max_attempts", "board_tick", "duplicate id", "arch \"x86\"", "id \"rpi/3\""} {
+	for _, want := range []string{"dispatcher.strategy", "link_quality", "agent.scoring.objective", "success_window_size", "weight_success_rate", "link_factor_wifi", "history_file", "max_attempts", "board_tick", "duplicate id", "arch \"x86\"", "id \"rpi/3\""} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing error about %q in:\n%s", want, joined)
 		}
@@ -144,13 +156,24 @@ clusters:
 func TestAgentEnv(t *testing.T) {
 	cfg := mustLoad(t, `
 broker: {host: 192.168.1.120}
+agent:
+  scoring: {link_factor_wired: 1.0, link_factor_wifi: 0.6, link_factor_unstable: 0.1}
 clusters:
-  - {id: rpi-1, mode: centralized}
-  - {id: rpi-2, mode: distributed}
+  - {id: rpi-1, mode: centralized, link_quality: 2}
+  - {id: rpi-2, mode: distributed, link_quality: wifi}
 `)
 	central := envMap(AgentEnv(cfg, cfg.Clusters[0]))
 	if central["MQTT_BROKER"] != "tcp://clusterless_admin:zaq1%40WSX@192.168.1.120:1883" {
 		t.Errorf("MQTT_BROKER = %s", central["MQTT_BROKER"])
+	}
+	if central["OBJECTIVE_FUNCTION"] != "reliability" || central["SUCCESS_WINDOW_SIZE"] != "20" || central["SUCCESS_LAPLACE_ALPHA"] != "1" {
+		t.Errorf("unexpected scoring env on centralized agent: %v", central)
+	}
+	if central["LINK_QUALITY"] != "unstable" || central["SCORE_LINK_FACTOR_WIFI"] != "0.6" || central["SCORE_LINK_FACTOR_UNSTABLE"] != "0.1" {
+		t.Errorf("unexpected link quality env: %v", central)
+	}
+	if central["SUCCESS_HISTORY_FILE"] != "/home/pi/work/rpi-deploy/task_history.log" {
+		t.Errorf("SUCCESS_HISTORY_FILE = %q", central["SUCCESS_HISTORY_FILE"])
 	}
 	if _, ok := central["BIDDING_WINDOW"]; ok {
 		t.Error("centralized agent should not get DRAB variables")

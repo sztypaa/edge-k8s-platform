@@ -36,18 +36,6 @@ type AuctionTrace struct {
 // ScoreFormula is type for score-calculating functions.
 type ScoreFormula func(bid BidPayload, req TaskCFP) int64
 
-// CurrentDefaultScoreFormula calculates score according to [model.Score]. 
-// If [req.MinCPUMilili] or [req.MinMemMiB] is 0 then their value is replaced with respective default from [protocol]
-func CurrentDefaultScoreFormula(bid BidPayload, req TaskCFP) int64 {
-	if req.MinCPUMilli == 0 {
-		req.MinCPUMilli = protocol.DefaultTaskMinCPUMilli
-	}
-	if req.MinMemMiB == 0 {
-		req.MinMemMiB = protocol.DefaultTaskMinMemMiB
-	}
-	return model.Score(bid.AvailCPUMilli, bid.AvailMemMiB, bid.TotalCPUMilli, bid.TotalMemMiB, bid.ImageCached, req)
-}
-
 // Expectation defines function checking if [AuctionTrace] satisfies requirements.
 type Expectation func(t *testing.T, trace *AuctionTrace)
 
@@ -431,15 +419,33 @@ func ExpectBidsMeetMinimumResources() Expectation {
 	}
 }
 
-// ExpectBidScoreMatchFormula defines requirements for score calculated with [ScoreFormula].
+// ExpectBidScoresMatchFormula defines requirements for score calculated with an explicit [ScoreFormula].
 func ExpectBidScoresMatchFormula(formula ScoreFormula) Expectation {
 	return func(t *testing.T, trace *AuctionTrace) {
 		t.Helper()
 		for _, bid := range trace.Bids {
 			expected := formula(bid, trace.Request)
 			if bid.Score != expected {
-				t.Errorf("Invalid score for cluster %s: got %d, expected %d (AvailCPU=%dm, AvailMem=%dMiB, Cached=%v)",
-					bid.ClusterID, bid.Score, expected, bid.AvailCPUMilli, bid.AvailMemMiB, bid.ImageCached)
+				t.Errorf("Invalid score for cluster %s: got %d, expected %d (AvailCPU=%dm, AvailMem=%dMiB, Cached=%v, SuccessRate=%.2f)",
+					bid.ClusterID, bid.Score, expected, bid.AvailCPUMilli, bid.AvailMemMiB, bid.ImageCached, bid.SuccessRate)
+			}
+		}
+	}
+}
+
+// ExpectValidBidScores verifies bid score and success_rate invariants without assuming a concrete scoring formula.
+func ExpectValidBidScores() Expectation {
+	return func(t *testing.T, trace *AuctionTrace) {
+		t.Helper()
+		for _, bid := range trace.Bids {
+			if bid.Score < 0 {
+				t.Errorf("Cluster %s reported negative score %d", bid.ClusterID, bid.Score)
+			}
+			if bid.SuccessRate < 0 || bid.SuccessRate > 1 {
+				t.Errorf("Cluster %s reported out-of-range success_rate %.4f (want [0, 1])", bid.ClusterID, bid.SuccessRate)
+			}
+			if bid.LinkQuality > uint8(model.LinkUnstable) {
+				t.Errorf("Cluster %s reported invalid link_quality %d (want 0..2)", bid.ClusterID, bid.LinkQuality)
 			}
 		}
 	}
