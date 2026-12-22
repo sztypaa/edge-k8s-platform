@@ -21,12 +21,14 @@ const (
 	MQTTKeepAlive     = 60 * time.Second
 
 	// Platform MQTT topics
-	TopicCFP        = "clusterless/auction/cfp"
-	TopicBids       = "clusterless/auction/bids"
-	TopicAck        = "clusterless/auction/ack"
-	TopicResults    = "clusterless/results"
-	TopicExecuteFmt = "clusterless/execute/%s"
-	TopicSubmit     = "clusterless/requests/submit"
+	TopicPrefix     = "edge/"
+	TopicAll        = TopicPrefix + "#"
+	TopicSubmit     = TopicPrefix + "tasks/submit"
+	TopicResults    = TopicPrefix + "tasks/results"
+	TopicCFP        = TopicPrefix + "auction/announce"
+	TopicBids       = TopicPrefix + "auction/bids"
+	TopicAck        = TopicPrefix + "auction/ack"
+	TopicExecuteFmt = TopicPrefix + "clusters/%s/execute"
 
 	// Acknowledgment statuses (two-phase dispatch)
 	AckStatusAccepted = "ACK"

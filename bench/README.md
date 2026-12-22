@@ -118,14 +118,14 @@ set -a; . deploy/generated/bench.env; set +a
 TASK_CMD="..." bash bench/run_b4.sh        # agenci rozproszeni
 ```
 
-W każdym z `REPEAT` (3) przebiegów loadgen najpierw przez `IDLE` (60 s) liczy wiadomości MQTT bez żadnych zadań, potem wysyła `TASKS` (20) zadań jedno po drugim i tyle samo naraz. Liczone są wszystkie wiadomości systemu (tematy `clusterless/...`). Wynik to linie podsumowania:
+W każdym z `REPEAT` (3) przebiegów loadgen najpierw przez `IDLE` (60 s) liczy wiadomości MQTT bez żadnych zadań, potem wysyła `TASKS` (20) zadań jedno po drugim i tyle samo naraz. Liczone są wszystkie wiadomości systemu (tematy `edge/...`). Wynik to linie podsumowania:
 - `[IDLE] ... mqtt_msgs_per_min` – ruch bez zadań,
 - `[SUMMARY] ... mqtt_msgs_per_task` – wiadomości na jedno zadanie, obok czasów odpowiedzi (`total_ms_median`, `ack_ms_median`).
 
 Szczegóły każdego zadania są w `b4.csv`, osobno dla każdego etapu.
 
 Przy porównaniu warto pamiętać o dwóch rzeczach:
-- agent rozproszony kopiuje każdy wynik także na stary temat `clusterless/results`, co daje jedną wiadomość więcej na zadanie,
+- agent rozproszony kopiuje każdy wynik także na temat `edge/tasks/results`, co daje jedną wiadomość więcej na zadanie,
 - czasy zależą głównie od okien licytacji: dispatcher zbiera oferty przez 1 s, a DRAB przez 250 ms plus 100 ms na zgłoszenia przejęcia.
 
 ## B5 – warunki sieci między klastrami

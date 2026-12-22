@@ -22,7 +22,7 @@ import (
 const (
 	defaultAckChanCapacity    = 16
 	defaultResultChanCapacity = 1
-	defaultDispatcherClientID = "clusterless-central-dispatcher"
+	defaultDispatcherClientID = "edge-central-dispatcher"
 )
 
 // AuctionSession is responsible for managing messages related to auction for task specified by taskID.

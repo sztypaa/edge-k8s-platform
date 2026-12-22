@@ -83,7 +83,8 @@ func (o *observer) onExecute(_ mqtt.Client, msg mqtt.Message) {
 	if json.Unmarshal(msg.Payload(), &task) != nil {
 		return
 	}
-	cluster := strings.TrimPrefix(msg.Topic(), protocol.TopicExecute(""))
+	prefix, suffix, _ := strings.Cut(protocol.TopicExecuteFmt, "%s")
+	cluster := strings.TrimSuffix(strings.TrimPrefix(msg.Topic(), prefix), suffix)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if t := o.get(task.TaskID); t != nil {
@@ -350,7 +351,7 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 	return client, nil
 }
 
-// countMessages counts every MQTT message of the system (all clusterless/ topics), it is the
+// countMessages counts every MQTT message of the system (all topics under protocol.TopicPrefix), it is the
 // overhead of the protocol. A separate client, so no message is counted twice.
 func countMessages(broker, user, pass string, count *atomic.Int64) (mqtt.Client, error) {
 	opts := mqtt.NewClientOptions()
@@ -364,9 +365,9 @@ func countMessages(broker, user, pass string, count *atomic.Int64) (mqtt.Client,
 		return nil, token.Error()
 	}
 	handler := func(mqtt.Client, mqtt.Message) { count.Add(1) }
-	if token := client.Subscribe("clusterless/#", protocol.MQTTQoS, handler); token.Wait() && token.Error() != nil {
+	if token := client.Subscribe(protocol.TopicAll, protocol.MQTTQoS, handler); token.Wait() && token.Error() != nil {
 		client.Disconnect(250)
-		return nil, fmt.Errorf("subscribe clusterless/#: %w", token.Error())
+		return nil, fmt.Errorf("subscribe %s: %w", protocol.TopicAll, token.Error())
 	}
 	return client, nil
 }

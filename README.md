@@ -37,10 +37,10 @@ edge-k8s-platform/
 ```
 
 ### Przepływ działania systemu i protokół dwufazowy (Two-Phase Dispatch)
-1. **Zgłoszenie zadania**: Klient wysyła `TaskCFP` przez HTTP `/submit` lub MQTT `clusterless/requests/submit`.
-2. **Zapytanie ofertowe (`clusterless/auction/cfp`)**:
-   - Dispatcher ogłasza aukcję. Agenci na klastrach sprawdzają stan wolnych zasobów i cache'u obrazu, publikując oferty `BidPayload` na `clusterless/auction/bids`.
-3. **Wybór kandydata i protokół ACK / RES (`clusterless/execute/<CLUSTER_ID>` oraz `clusterless/auction/ack`)**:
+1. **Zgłoszenie zadania**: Klient wysyła `TaskCFP` przez HTTP `/submit` lub MQTT `edge/tasks/submit`.
+2. **Zapytanie ofertowe (`edge/auction/announce`)**:
+   - Dispatcher ogłasza aukcję. Agenci na klastrach sprawdzają stan wolnych zasobów i cache'u obrazu, publikując oferty `BidPayload` na `edge/auction/bids`.
+3. **Wybór kandydata i protokół ACK / RES (`edge/clusters/<CLUSTER_ID>/execute` oraz `edge/auction/ack`)**:
    - Licytator typuje zwycięzcę według `Score` (opis niżej) i przesyła mu zadanie.
    - Wytypowany agent w sekcji krytycznej ponownie weryfikuje dostępność zasobów (`tryAcceptAndReserve`):
      - **Akceptacja (`ACK`)**: Klaster rezerwuje zasoby w `ReservationTracker`, wysyła `AckPayload{Status: "ACK"}` i uruchamia jednorazowy Pod.
@@ -49,7 +49,7 @@ edge-k8s-platform/
    - **`fallback` (`RankingFallbackStrategy`, domyślna)**: Licytator generuje ranking ofert. W razie rezygnacji klastra natychmiast przekazuje zadanie kolejnemu kandydatowi z posortowanej listy.
    - **`reauction` (`ReauctionStrategy`)**: W razie rezygnacji licytator restartuje licytację (nowy CFP), dzięki czemu pobiera świeże oferty uwzględniające już nowe obciążenie klastrów.
    - Strategia jest wybierana przy uruchomieniu aplikacji i pozostaje stała w czasie jej działania. Konfiguracja odbywa się przez flagę startową CLI `-strategy` (np. `go run ./dispatcher -strategy=reauction`) lub zmienną środowiskową `DISPATCHER_STRATEGY=fallback|reauction`.
-5. **Wynik zadania (`clusterless/results`)**: Po zakończeniu Poda agent zwalnia rezerwację i publikuje `TaskResult`.
+5. **Wynik zadania (`edge/tasks/results`)**: Po zakończeniu Poda agent zwalnia rezerwację i publikuje `TaskResult`.
 
 ### Funkcja celu (`Score`)
 
