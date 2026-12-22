@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"k8s-mqtt-agent/pkg/protocol"
@@ -40,6 +39,7 @@ type trace struct {
 	ackAt        time.Time
 	bestClaim    *protocol.BidRecord
 	claims       int
+	completed    int
 	executors    map[string]bool // clusters that ran the task; more than one means double execution
 }
 
@@ -110,6 +110,19 @@ func (o *observer) onAck(_ mqtt.Client, msg mqtt.Message) {
 		t.executedOn(ack.ClusterID)
 	} else {
 		t.resignations++
+	}
+}
+
+// onResult counts the successful results, both kinds of agents publish them on the same topic.
+func (o *observer) onResult(_ mqtt.Client, msg mqtt.Message) {
+	var res protocol.TaskResult
+	if json.Unmarshal(msg.Payload(), &res) != nil || res.Status != protocol.TaskStatusSucceeded {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if t := o.get(res.TaskID); t != nil {
+		t.completed++
 	}
 }
 
@@ -200,7 +213,7 @@ type record struct {
 var csvHeader = []string{
 	"label", "task_id", "image", "submitted_at", "total_ms", "ack_ms", "pod_ms", "http_status", "status",
 	"cluster", "image_cached", "bids", "dispatches", "resignations", "ack_at", "done_at", "error",
-	"executions",
+	"executions", "completed",
 }
 
 func (r record) row() []string {
@@ -253,6 +266,7 @@ func (r record) row() []string {
 		r.doneAt.Format(time.RFC3339Nano),
 		r.err,
 		strconv.Itoa(len(r.trace.executors)),
+		strconv.Itoa(r.trace.completed),
 	}
 }
 
@@ -340,6 +354,7 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 		protocol.TopicBids:         obs.onBid,
 		protocol.TopicAck:          obs.onAck,
 		protocol.TopicExecute("+"): obs.onExecute,
+		protocol.TopicResults:      obs.onResult,
 		protocol.TopicBoardEvents:  obs.onBoardEvent,
 	}
 	for topic, handler := range subscriptions {
@@ -351,9 +366,49 @@ func connectMQTT(broker, user, pass string, obs *observer) (mqtt.Client, error) 
 	return client, nil
 }
 
-// countMessages counts every MQTT message of the system (all topics under protocol.TopicPrefix), it is the
-// overhead of the protocol. A separate client, so no message is counted twice.
-func countMessages(broker, user, pass string, count *atomic.Int64) (mqtt.Client, error) {
+// messageCounter counts the MQTT messages of the system per topic (all topics under protocol.TopicPrefix).
+type messageCounter struct {
+	mu     sync.Mutex
+	topics map[string]int
+}
+
+func (c *messageCounter) add(topic string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.topics[topic]++
+}
+
+func (c *messageCounter) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.topics = make(map[string]int)
+}
+
+// totals returns the number of messages published to the broker and delivered by the broker.
+// Announcements and board events go to every cluster, the results only to the dispatcher
+// (nobody reads them in the distributed mode), the other messages to one receiver.
+func (c *messageCounter) totals(clusters int) (published, delivered int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for topic, n := range c.topics {
+		published += n
+		switch topic {
+		case protocol.TopicCFP, protocol.TopicBoardEvents:
+			delivered += n * clusters
+		case protocol.TopicResults:
+			if c.topics[protocol.TopicBoardEvents] == 0 {
+				delivered += n
+			}
+		default:
+			delivered += n
+		}
+	}
+	return published, delivered
+}
+
+// countMessages counts every MQTT message of the system, it is the overhead of the protocol.
+// A separate client, so no message is counted twice.
+func countMessages(broker, user, pass string, count *messageCounter) (mqtt.Client, error) {
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(broker)
 	opts.SetUsername(user)
@@ -364,7 +419,7 @@ func countMessages(broker, user, pass string, count *atomic.Int64) (mqtt.Client,
 	if token := client.Connect(); token.Wait() && token.Error() != nil {
 		return nil, token.Error()
 	}
-	handler := func(mqtt.Client, mqtt.Message) { count.Add(1) }
+	handler := func(_ mqtt.Client, msg mqtt.Message) { count.add(msg.Topic()) }
 	if token := client.Subscribe(protocol.TopicAll, protocol.MQTTQoS, handler); token.Wait() && token.Error() != nil {
 		client.Disconnect(250)
 		return nil, fmt.Errorf("subscribe %s: %w", protocol.TopicAll, token.Error())
@@ -427,6 +482,7 @@ func main() {
 	burst := flag.Bool("burst", false, "submit all tasks at once")
 	sequential := flag.Bool("sequential", false, "submit the next task only after the previous one finished")
 	linger := flag.Duration("linger", 2*time.Second, "how long to keep listening to MQTT after the last response (late events, double executions)")
+	clusters := flag.Int("clusters", 2, "number of clusters, used to count the MQTT messages delivered by the broker")
 	idle := flag.Duration("idle", 0, "count MQTT messages this long before the first task (traffic without tasks)")
 	images := flag.String("images", "", "comma separated images, the first one is the most popular")
 	alpha := flag.Float64("zipf", 0.75, "Zipf exponent for choosing images")
@@ -453,8 +509,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("[FATAL] MQTT connection failed: %v", err)
 	}
-	var messages atomic.Int64
-	countClient, err := countMessages(*broker, *user, *pass, &messages)
+	messages := &messageCounter{topics: make(map[string]int)}
+	countClient, err := countMessages(*broker, *user, *pass, messages)
 	if err != nil {
 		log.Fatalf("[FATAL] MQTT connection failed: %v", err)
 	}
@@ -483,9 +539,10 @@ func main() {
 	if *idle > 0 {
 		log.Printf("[INFO] Counting MQTT messages for %s without tasks", *idle)
 		time.Sleep(*idle)
-		log.Printf("[IDLE] label=%s mqtt_msgs_per_min=%.1f", *label, float64(messages.Load())/idle.Minutes())
+		published, _ := messages.totals(*clusters)
+		log.Printf("[IDLE] label=%s mqtt_msgs_per_min=%.1f", *label, float64(published)/idle.Minutes())
 	}
-	messagesBefore := messages.Load()
+	messages.reset()
 
 	log.Printf("[INFO] Submitting %d tasks to %s (label: %s, burst: %v, sequential: %v)", *tasks, strings.Join(targets, ", "), *label, *burst, *sequential)
 
@@ -521,7 +578,7 @@ func main() {
 	time.Sleep(*linger)
 	mqttClient.Disconnect(250)
 	countClient.Disconnect(250)
-	taskMessages := messages.Load() - messagesBefore
+	published, delivered := messages.totals(*clusters)
 
 	obs.mu.Lock()
 	for i := range records {
@@ -533,12 +590,12 @@ func main() {
 		log.Fatalf("[FATAL] Failed to write %s: %v", *out, err)
 	}
 	log.Printf("[INFO] Results appended to %s", *out)
-	log.Print(summary(*label, records, taskMessages))
+	log.Print(summary(*label, records, published, delivered))
 }
 
 // summary is one line per run: how many tasks succeeded, response times, double executions,
 // MQTT messages per task and how many tasks each cluster ran.
-func summary(label string, records []record, messages int64) string {
+func summary(label string, records []record, published, delivered int) string {
 	var totals, acks []int64
 	ok, doubled := 0, 0
 	perCluster := make(map[string]int)
@@ -560,12 +617,13 @@ func summary(label string, records []record, messages int64) string {
 		clusters = append(clusters, fmt.Sprintf("%s:%d", id, n))
 	}
 	sort.Strings(clusters)
-	perTask := 0.0
+	publishedPerTask, deliveredPerTask := 0.0, 0.0
 	if len(records) > 0 {
-		perTask = float64(messages) / float64(len(records))
+		publishedPerTask = float64(published) / float64(len(records))
+		deliveredPerTask = float64(delivered) / float64(len(records))
 	}
-	return fmt.Sprintf("[SUMMARY] label=%s succeeded=%d/%d total_ms_median=%d total_ms_p95=%d ack_ms_median=%d double_executions=%d mqtt_msgs_per_task=%.1f clusters=%s",
-		label, ok, len(records), percentile(totals, 50), percentile(totals, 95), percentile(acks, 50), doubled, perTask, strings.Join(clusters, ","))
+	return fmt.Sprintf("[SUMMARY] label=%s succeeded=%d/%d total_ms_median=%d total_ms_p95=%d ack_ms_median=%d double_executions=%d mqtt_msgs_per_task=%.1f mqtt_delivered_per_task=%.1f clusters=%s",
+		label, ok, len(records), percentile(totals, 50), percentile(totals, 95), percentile(acks, 50), doubled, publishedPerTask, deliveredPerTask, strings.Join(clusters, ","))
 }
 
 func percentile(values []int64, p int) int64 {
