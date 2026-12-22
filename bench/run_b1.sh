@@ -15,6 +15,7 @@ for i in $(seq 1 "${REPEAT}"); do
     image="${REGISTRY}:${tag}"
     echo "==> B1 run ${i}/${REPEAT}: ${image}"
     remove_images "${image}"
+    wait_for_kubelet
     loadgen -tasks 1 -images "${image}" -cmd "${TASK_CMD}" -cpu 500 -mem 128 -label cold -out "${OUT}"
     pull_images "${image}"
     loadgen -tasks 1 -images "${image}" -cmd "${TASK_CMD}" -cpu 500 -mem 128 -label warm -out "${OUT}"
