@@ -200,6 +200,7 @@ clusters: [{id: rpi-1}]
 		"MQTT_BROKER":         "tcp://192.168.1.120:1883",
 		"MQTT_USER":           "clusterless_admin",
 		"MQTT_PASS":           "zaq1@WSX",
+		"BIDDING_WINDOW":      "1s",
 		"QUEUE_TIMEOUT":       "30s",
 	}
 	for k, v := range want {

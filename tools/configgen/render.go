@@ -89,6 +89,7 @@ func DispatcherEnv(c Config) []envVar {
 		{"MQTT_USER", c.Broker.User},
 		{"MQTT_PASS", c.Broker.Password},
 		{"HTTP_ADDR", d.HTTPAddr},
+		{"BIDDING_WINDOW", d.BiddingWindow.String()},
 		{"QUEUE_TIMEOUT", d.QueueTimeout.String()},
 		{"QUEUE_RETRY_INTERVAL", d.QueueRetryInterval.String()},
 	}

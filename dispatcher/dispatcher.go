@@ -588,13 +588,14 @@ func main() {
 	strategyFlag := flag.String("strategy", envutil.GetEnv("DISPATCHER_STRATEGY", protocol.DefaultStrategy), "Auctioneer strategy: 'fallback' (ranking fallback) or 'reauction'")
 	brokerFlag := flag.String("broker", envutil.GetEnv("MQTT_BROKER", protocol.DefaultMQTTBroker), "MQTT broker address")
 	httpAddrFlag := flag.String("http", envutil.GetEnv("HTTP_ADDR", protocol.DefaultHTTPAddr), "HTTP server listen address")
+	biddingWindowFlag := flag.Duration("bidding-window", envutil.GetDurationEnv("BIDDING_WINDOW", protocol.DefaultBiddingDuration), "How long bids are collected in one auction")
 	queueTimeoutFlag := flag.Duration("queue-timeout", envutil.GetDurationEnv("QUEUE_TIMEOUT", protocol.DefaultQueueTimeout), "Maximum time a task can wait in queue for cluster resources")
 	queueRetryFlag := flag.Duration("queue-retry", envutil.GetDurationEnv("QUEUE_RETRY_INTERVAL", protocol.DefaultQueueRetryInterval), "Interval between periodic allocation retries for queued tasks")
 	flag.Parse()
 
-	strat := strategy.ResolveStrategy(*strategyFlag)
-	log.Printf("[INIT] Dispatcher strategy configured: %s | QueueTimeout: %v | QueueRetry: %v",
-		strat.Name(), *queueTimeoutFlag, *queueRetryFlag)
+	strat := strategy.ResolveStrategyWithWindow(*strategyFlag, *biddingWindowFlag)
+	log.Printf("[INIT] Dispatcher strategy configured: %s | BiddingWindow: %v | QueueTimeout: %v | QueueRetry: %v",
+		strat.Name(), *biddingWindowFlag, *queueTimeoutFlag, *queueRetryFlag)
 
 	mqttUser := envutil.GetEnv("MQTT_USER", protocol.DefaultMQTTUser)
 	mqttPass := envutil.GetEnv("MQTT_PASS", protocol.DefaultMQTTPass)

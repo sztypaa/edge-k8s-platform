@@ -18,6 +18,7 @@ dispatcher:
   arch: amd64
   strategy: fallback          # fallback | reauction
   http_addr: ":8080"
+  bidding_window: 1s          # how long bids are collected in one auction
   queue_timeout: 15s
   queue_retry_interval: 2s
 
