@@ -12,6 +12,7 @@ WEIGHTS="${WEIGHTS:-0 0.1 0.4}"
 TASKS="${TASKS:-12}"
 RATE="${RATE:-0.2}"
 REPEAT="${REPEAT:-10}"
+CPU="${CPU:-1500}"
 OUT="${RESULTS_DIR}/b2.csv"
 FN_A="${REGISTRY}:fn-a"
 FN_B="${REGISTRY}:fn-b"
@@ -29,7 +30,7 @@ for i in $(seq 1 "${REPEAT}"); do
     pull_images_on "${WORKERS[1]}" "${FN_C}" "${FN_D}"
     wait_for_kubelet
     loadgen -tasks "${TASKS}" -rate "${RATE}" -images "${FN_A},${FN_B},${FN_C},${FN_D}" -zipf 0.75 -seed "${i}" \
-      -cmd "${TASK_CMD}" -cpu 1500 -mem 128 -label "b2-w${weight//./-}" -out "${OUT}"
+      -cmd "${TASK_CMD}" -cpu "${CPU}" -mem 128 -label "b2-w${weight//./-}" -out "${OUT}"
   done
 done
 echo "==> B2 done, results in ${OUT}"

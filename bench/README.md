@@ -57,6 +57,19 @@ B2, B3 (tryb rozproszony) i B7 same zmieniają ustawienia agentów: dopisują je
 
 Wyniki zapisują się w `~/bench-results` na VM (poza `~/deploy`, więc kolejne wgranie kodu ich nie kasuje). Wiersze są dopisywane, więc kolejne uruchomienia trafiają do tego samego pliku.
 
+## Maszyny wirtualne w laboratorium (lab-net-52)
+
+VM-ki są amd64 i mają po 2 vCPU, więc potrzebne są inne obrazy i mniejsze żądania CPU. Na `edge-control`:
+
+```
+sudo podman login docker.io
+REGISTRY=<login>/edge-task bash bench/build_images.sh    # raz, buduje i wysyła obrazy
+REGISTRY=<login>/edge-task bash bench/run_lab.sh         # wszystkie testy trybu z bench.env
+REGISTRY=<login>/edge-task bash bench/run_lab.sh 3 4     # tylko B3 i B4
+```
+
+Obrazy to `busybox` z plikiem losowych danych, `light` ma ok. 2 MB. `run_lab.sh` używa dwóch pierwszych klastrów z `config.yaml`, a agentów na pozostałych zatrzymuje, bo przy 12 klastrach zadania rozkładają się tak, że nie widać kolejki, wagi obrazu ani awarii jednego klastra. Tylko B4 jest powtarzany dla większej liczby klastrów (`SCALE="4 8 12"`). Na końcu, także po Ctrl+C, wszyscy agenci są uruchamiani z powrotem.
+
 ## Tryb rozproszony (Etap II, DRAB)
 
 Te same skrypty działają z agentami rozproszonymi. Najpierw wgraj `distributed_agent` na oba Raspberry (opis w `distributed_agent/README.md`), potem ustaw na VM:
