@@ -80,6 +80,7 @@ type Dispatcher struct {
 	Arch               string   `json:"arch"`
 	Strategy           string   `json:"strategy"`
 	HTTPAddr           string   `json:"http_addr"`
+	BiddingWindow      Duration `json:"bidding_window"`
 	QueueTimeout       Duration `json:"queue_timeout"`
 	QueueRetryInterval Duration `json:"queue_retry_interval"`
 }
@@ -189,6 +190,7 @@ func Defaults() Config {
 			Arch:               "amd64",
 			Strategy:           protocol.DefaultStrategy,
 			HTTPAddr:           protocol.DefaultHTTPAddr,
+			BiddingWindow:      Duration(protocol.DefaultBiddingDuration),
 			QueueTimeout:       Duration(protocol.DefaultQueueTimeout),
 			QueueRetryInterval: Duration(protocol.DefaultQueueRetryInterval),
 		},
@@ -343,6 +345,7 @@ func (c Config) Validate() (errs, warns []string) {
 		errf("dispatcher.arch %q is invalid (arm64, amd64 or arm)", c.Dispatcher.Arch)
 	}
 	checkAddr(errf, "dispatcher.http_addr", c.Dispatcher.HTTPAddr)
+	checkPositive(errf, "dispatcher.bidding_window", c.Dispatcher.BiddingWindow)
 	checkPositive(errf, "dispatcher.queue_timeout", c.Dispatcher.QueueTimeout)
 	checkPositive(errf, "dispatcher.queue_retry_interval", c.Dispatcher.QueueRetryInterval)
 

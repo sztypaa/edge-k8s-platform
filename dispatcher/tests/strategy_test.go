@@ -229,3 +229,17 @@ func TestResolveStrategy(t *testing.T) {
 		t.Errorf("Expected default to fallback, got %s", s3.Name())
 	}
 }
+
+func TestResolveStrategyWithWindow(t *testing.T) {
+	window := 250 * time.Millisecond
+
+	fallback, ok := strategy.ResolveStrategyWithWindow("fallback", window).(*strategy.RankingFallbackStrategy)
+	if !ok || fallback.BiddingDuration != window {
+		t.Errorf("fallback does not use the given bidding window: %+v", fallback)
+	}
+
+	reauction, ok := strategy.ResolveStrategyWithWindow("reauction", window).(*strategy.ReauctionStrategy)
+	if !ok || reauction.BiddingDuration != window {
+		t.Errorf("reauction does not use the given bidding window: %+v", reauction)
+	}
+}

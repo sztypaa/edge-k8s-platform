@@ -9,6 +9,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
+// The default limit of client-go (5 requests per second) delays bids and ACKs when many tasks
+// are submitted at once, so the dispatcher takes the cluster for unavailable.
+const (
+	clientQPS   = 100
+	clientBurst = 200
+)
+
 // NewClient creates [kubernetes.Clientset] according with configuration loaded from kubeconfigPath
 func NewClient(kubeconfigPath string) (*kubernetes.Clientset, error) {
 	config, err := rest.InClusterConfig()
@@ -18,6 +25,9 @@ func NewClient(kubeconfigPath string) (*kubernetes.Clientset, error) {
 			return nil, fmt.Errorf("k8s config error: %w", err)
 		}
 	}
+
+	config.QPS = clientQPS
+	config.Burst = clientBurst
 
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {

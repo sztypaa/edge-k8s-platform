@@ -19,7 +19,7 @@ import (
 const (
 	podPollInterval     = 500 * time.Millisecond
 	workerAppLabelKey   = "app"
-	workerAppLabelValue = "clusterless-worker"
+	workerAppLabelValue = "edge-task"
 	workerTaskLabelKey  = "task-id"
 	workerContainerName = "worker"
 )

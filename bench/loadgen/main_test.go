@@ -139,7 +139,7 @@ func TestDoubleExecutionIsCounted(t *testing.T) {
 	if got := column(rec, "executions"); got != "2" {
 		t.Errorf("executions = %q, want 2", got)
 	}
-	if s := summary("x", []record{rec}, 0); !strings.Contains(s, "double_executions=1") {
+	if s := summary("x", []record{rec}, 0, 0); !strings.Contains(s, "double_executions=1") {
 		t.Errorf("summary does not report the double execution: %s", s)
 	}
 }
@@ -192,10 +192,39 @@ func TestSummaryCountsMessagesAndClusters(t *testing.T) {
 		return record{httpStatus: 200, result: protocol.TaskResult{ClusterID: cluster, Status: protocol.TaskStatusSucceeded}}
 	}
 	records := []record{ok("rpi-2"), ok("rpi-1"), ok("rpi-2"), {err: "connection reset"}}
-	s := summary("x", records, 30)
-	for _, want := range []string{"succeeded=3/4", "mqtt_msgs_per_task=7.5", "clusters=rpi-1:1,rpi-2:2"} {
+	s := summary("x", records, 30, 45)
+	for _, want := range []string{"succeeded=3/4", "mqtt_msgs_per_task=7.5", "mqtt_delivered_per_task=11.2", "clusters=rpi-1:1,rpi-2:2"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("summary has no %q: %s", want, s)
+		}
+	}
+}
+
+func TestCompletedCountsOnlySuccessfulResults(t *testing.T) {
+	obs := &observer{traces: map[string]*trace{}}
+	obs.track("t1")
+	obs.onResult(nil, msg(t, protocol.TopicResults, protocol.TaskResult{TaskID: "t1", Status: protocol.TaskStatusTimeout}))
+	obs.onResult(nil, msg(t, protocol.TopicResults, protocol.TaskResult{TaskID: "t1-r2", Status: protocol.TaskStatusSucceeded}))
+	if got := obs.traces["t1"].completed; got != 1 {
+		t.Errorf("completed = %d, want 1", got)
+	}
+}
+
+func TestMessageCounter(t *testing.T) {
+	tests := []struct {
+		name                 string
+		topics               map[string]int
+		published, delivered int
+	}{
+		{"centralized", map[string]int{
+			protocol.TopicCFP: 1, protocol.TopicBids: 3, protocol.TopicExecute("rpi-1"): 1, protocol.TopicAck: 1, protocol.TopicResults: 1,
+		}, 7, 9},
+		{"distributed", map[string]int{protocol.TopicBoardEvents: 6, protocol.TopicResults: 1}, 7, 18},
+	}
+	for _, tt := range tests {
+		c := &messageCounter{topics: tt.topics}
+		if p, d := c.totals(3); p != tt.published || d != tt.delivered {
+			t.Errorf("%s: published=%d delivered=%d, want %d and %d", tt.name, p, d, tt.published, tt.delivered)
 		}
 	}
 }

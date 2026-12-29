@@ -346,13 +346,22 @@ func (s *ReauctionStrategy) allocateSingleAuction(ctx context.Context, mgr Aucti
 // - "fallback", "ranking": RankingFallbackStrategy
 // - "reauction", "retry": ReauctionStrategy
 func ResolveStrategy(name string) AuctioneerStrategy {
+	return ResolveStrategyWithWindow(name, protocol.DefaultBiddingDuration)
+}
+
+// ResolveStrategyWithWindow works like [ResolveStrategy], but the strategy collects bids for biddingWindow.
+func ResolveStrategyWithWindow(name string, biddingWindow time.Duration) AuctioneerStrategy {
 	normalized := strings.ToLower(strings.TrimSpace(name))
 	switch normalized {
 	case "reauction", "retry":
-		return NewReauctionStrategy()
+		s := NewReauctionStrategy()
+		s.BiddingDuration = biddingWindow
+		return s
 	case "fallback", "ranking":
 		fallthrough
 	default:
-		return NewRankingFallbackStrategy()
+		s := NewRankingFallbackStrategy()
+		s.BiddingDuration = biddingWindow
+		return s
 	}
 }

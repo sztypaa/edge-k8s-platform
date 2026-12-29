@@ -4,7 +4,7 @@ import "time"
 
 const (
 	// TopicBoardEvents is the shared MQTT event stream for the Decentralized Reactive Auction Board (DRAB).
-	TopicBoardEvents = "clusterless/board/events"
+	TopicBoardEvents = TopicPrefix + "board/events"
 
 	// Default timing and retry constants for DRAB.
 	DefaultBiddingWindow = 250 * time.Millisecond
